@@ -21,6 +21,8 @@ const sanity_prompts = [_][]const u8{
     "What is the capital of France? Answer in one short sentence.",
     "Write a Python function to compute the factorial of n.",
     "List three prime numbers greater than 20.",
+    "What is 17 * 23? Show the final number.",
+    "Write a one-line bash command to count lines in a file named data.txt.",
 };
 
 const TimingAccum = struct {
@@ -230,6 +232,7 @@ pub fn main(init: std.process.Init) !u8 {
     var nan_count: usize = 0;
     var greedy_tokens = try a.alloc(u32, steps);
     defer a.free(greedy_tokens);
+    @memset(greedy_tokens, 0);
     const step_logits = try a.alloc(f32, steps * V);
     defer a.free(step_logits);
     @memset(step_logits, 0.0);

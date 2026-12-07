@@ -1,5 +1,6 @@
 //! Pure-MoE CUDA Stage 1 engine for Ergo-TFQ6 (`[first_layer..end_layer)`).
 const std = @import("std");
+const builtin = @import("builtin");
 const cuda = @import("cuda");
 const core = @import("core");
 
@@ -1145,12 +1146,32 @@ fn bcastColBf16(self: *const Engine, t_opt: ?core.safetensors.Tensor, rows_out: 
     return dev;
 }
 
-fn scatterHostBytes(self: *const Engine, local_bytes: usize, peer_fn: anytype) !DeviceBuffer {
+const StagingBuf = struct {
+    buf: ?DeviceBuffer = null,
+
+    fn ensure(self: *StagingBuf, d: *const Driver, bytes: usize) !DeviceBuffer {
+        if (self.buf) |b| {
+            if (b.len >= bytes) return b;
+            var old = b;
+            old.free();
+            self.buf = null;
+        }
+        const fresh = try DeviceBuffer.alloc(d, bytes);
+        self.buf = fresh;
+        return fresh;
+    }
+
+    fn deinit(self: *StagingBuf) void {
+        if (self.buf) |*b| b.free();
+        self.buf = null;
+    }
+};
+
+fn scatterHostBytes(self: *const Engine, staging: *StagingBuf, local_bytes: usize, peer_fn: anytype) !DeviceBuffer {
     const g = &(self.tp_group.?);
     var own = try DeviceBuffer.alloc(&self.driver, local_bytes);
     errdefer own.free();
-    var stage_dev = try DeviceBuffer.alloc(&self.driver, local_bytes);
-    defer stage_dev.free();
+    const stage_dev = try staging.ensure(&self.driver, local_bytes);
     if (self.tp_rank == 0) {
         const mine = try peer_fn.sliceForRank(0);
         defer self.gpa.free(mine);
@@ -1180,31 +1201,44 @@ const MoeTransferHdr = extern struct {
 
 fn bcastOptionalSlice(
     self: *const Engine,
+    staging: *StagingBuf,
     peer: usize,
     bytes: usize,
     root_slice: ?[]const u8,
 ) !?DeviceBuffer {
     if (bytes == 0) return null;
     const g = &(self.tp_group.?);
-    var buf = try DeviceBuffer.alloc(&self.driver, bytes);
-    errdefer buf.free();
-    if (self.tp_rank == 0) {
-        try buf.upload(0, root_slice.?);
+    if (self.tp_rank == peer) {
+        var own = try DeviceBuffer.alloc(&self.driver, bytes);
+        errdefer own.free();
+        if (self.tp_rank == 0) {
+            try own.upload(0, root_slice.?);
+        }
+        try g.broadcastBytes(self.stream, own.ptr, bytes, 0);
+        try self.stream.synchronize();
+        return own;
     }
-    try g.broadcastBytes(self.stream, buf.ptr, bytes, 0);
+    const stage_dev = try staging.ensure(&self.driver, bytes);
+    if (self.tp_rank == 0) {
+        try stage_dev.upload(0, root_slice.?);
+    }
+    try g.broadcastBytes(self.stream, stage_dev.ptr, bytes, 0);
     try self.stream.synchronize();
-    if (self.tp_rank == peer) return buf;
-    buf.free();
     return null;
 }
 
-fn distributeMoeLayer(self: *const Engine, io: std.Io, model_dir: []const u8, li: u32) !OwnedMoeLayer {
+fn distributeMoeLayer(self: *const Engine, io: std.Io, staging: *StagingBuf, model_dir: []const u8, li: u32) !OwnedMoeLayer {
     const g = &(self.tp_group.?);
     var hdr_dev = try DeviceBuffer.alloc(&self.driver, @sizeOf(MoeTransferHdr));
     defer hdr_dev.free();
 
     var root_file: ?std.Io.File = null;
-    defer if (root_file) |*f| f.close(io);
+    defer if (root_file) |*f| {
+        if (comptime builtin.os.tag == .linux) {
+            _ = std.os.linux.fadvise(f.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
+        }
+        f.close(io);
+    };
     var root_map: ?std.Io.File.MemoryMap = null;
     defer if (root_map) |*m| m.destroy(io);
     var parsed_opt: ?cuda.tfq3_format.tfq6.Tfp6Shard = null;
@@ -1228,6 +1262,9 @@ fn distributeMoeLayer(self: *const Engine, io: std.Io, model_dir: []const u8, li
         const len: usize = std.math.cast(usize, (try f.stat(io)).size) orelse return error.InvalidTfq6Shard;
         var map = try std.Io.File.MemoryMap.create(io, f, .{ .len = len, .protection = .{ .read = true, .write = false }, .populate = false });
         errdefer map.destroy(io);
+        if (comptime builtin.os.tag == .linux) {
+            _ = std.os.linux.madvise(map.memory.ptr, map.memory.len, std.os.linux.MADV.SEQUENTIAL);
+        }
         const parsed = try cuda.tfq3_format.tfq6.validateTfp6Shard(map.memory);
         root_file = f;
         root_map = map;
@@ -1284,22 +1321,22 @@ fn distributeMoeLayer(self: *const Engine, io: std.Io, model_dir: []const u8, li
             try hdr_dev.download(0, std.mem.asBytes(&hdr));
         }
 
-        const w_opt = try bcastOptionalSlice(self, peer, @intCast(hdr.words_bytes), if (peer_comp) |c| c.words else null);
+        const w_opt = try bcastOptionalSlice(self, staging, peer, @intCast(hdr.words_bytes), if (peer_comp) |c| c.words else null);
         errdefer if (w_opt) |b| {
             var tmp = b;
             tmp.free();
         };
-        const sc_opt = try bcastOptionalSlice(self, peer, @intCast(hdr.scales_bytes), if (peer_comp) |c| c.scales else null);
+        const sc_opt = try bcastOptionalSlice(self, staging, peer, @intCast(hdr.scales_bytes), if (peer_comp) |c| c.scales else null);
         errdefer if (sc_opt) |b| {
             var tmp = b;
             tmp.free();
         };
-        const susv_opt = try bcastOptionalSlice(self, peer, @intCast(hdr.su_sv_bytes), if (peer_comp) |c| c.su_sv else null);
+        const susv_opt = try bcastOptionalSlice(self, staging, peer, @intCast(hdr.su_sv_bytes), if (peer_comp) |c| c.su_sv else null);
         errdefer if (susv_opt) |b| {
             var tmp = b;
             tmp.free();
         };
-        const metas_opt = try bcastOptionalSlice(self, peer, @intCast(hdr.metas_bytes), if (peer_comp) |c| std.mem.sliceAsBytes(c.metas) else null);
+        const metas_opt = try bcastOptionalSlice(self, staging, peer, @intCast(hdr.metas_bytes), if (peer_comp) |c| std.mem.sliceAsBytes(c.metas) else null);
         errdefer if (metas_opt) |b| {
             var tmp = b;
             tmp.free();
@@ -1366,6 +1403,9 @@ fn loadLayerRangeDistributed(self: *const Engine, io: std.Io, model_dir: []const
     const attn_in_local: usize = self.q_heads_local * hd;
     const is_root = self.tp_rank == 0;
 
+    var staging: StagingBuf = .{};
+    defer staging.deinit();
+
     for (0..n_layers) |idx| {
         const li: u32 = self.first_layer + @as(u32, @intCast(idx));
         var attn_norm_w = try bcastF32Tensor(self, if (is_root) try store_opt.?.getLayer(li, "attention_norm.weight") else null, H);
@@ -1376,7 +1416,7 @@ fn loadLayerRangeDistributed(self: *const Engine, io: std.Io, model_dir: []const
         errdefer k_norm_w.free();
 
         const wqkv_t = if (is_root) try store_opt.?.getLayer(li, "attention.wqkv.weight") else undefined;
-        var wqkv = try scatterHostBytes(self, @as(usize, self.qkv_out_local) * H * 2, struct {
+        var wqkv = try scatterHostBytes(self, &staging, @as(usize, self.qkv_out_local) * H * 2, struct {
             eng: *const Engine,
             t: core.safetensors.Tensor,
             fn sliceForRank(ctx: @This(), rank: u32) ![]u8 {
@@ -1386,7 +1426,7 @@ fn loadLayerRangeDistributed(self: *const Engine, io: std.Io, model_dir: []const
         errdefer wqkv.free();
 
         const wo_t = if (is_root) try store_opt.?.getLayer(li, "attention.wo.weight") else undefined;
-        var wo = try scatterHostBytes(self, H * attn_in_local * 2, struct {
+        var wo = try scatterHostBytes(self, &staging, H * attn_in_local * 2, struct {
             eng: *const Engine,
             t: core.safetensors.Tensor,
             h: usize,
@@ -1409,7 +1449,7 @@ fn loadLayerRangeDistributed(self: *const Engine, io: std.Io, model_dir: []const
         errdefer router_bias.free();
 
         const sh_up_t = if (is_root) try store_opt.?.getLayerAlt(li, "feed_forward.shared_up_proj", "feed_forward.shared_up_proj.weight") else undefined;
-        var shared_up = try scatterHostBytes(self, @as(usize, self.shared_inter_local) * H * 2, struct {
+        var shared_up = try scatterHostBytes(self, &staging, @as(usize, self.shared_inter_local) * H * 2, struct {
             eng: *const Engine,
             t: core.safetensors.Tensor,
             s: usize,
@@ -1421,7 +1461,7 @@ fn loadLayerRangeDistributed(self: *const Engine, io: std.Io, model_dir: []const
         errdefer shared_up.free();
 
         const sh_dn_t = if (is_root) try store_opt.?.getLayerAlt(li, "feed_forward.shared_down_proj", "feed_forward.shared_down_proj.weight") else undefined;
-        var shared_down = try scatterHostBytes(self, H * @as(usize, self.shared_inter_local) * 2, struct {
+        var shared_down = try scatterHostBytes(self, &staging, H * @as(usize, self.shared_inter_local) * 2, struct {
             eng: *const Engine,
             t: core.safetensors.Tensor,
             h: usize,
@@ -1436,7 +1476,7 @@ fn loadLayerRangeDistributed(self: *const Engine, io: std.Io, model_dir: []const
         errdefer shared_norm_w.free();
 
         const ex_norm_t = if (is_root) try store_opt.?.getLayer(li, "feed_forward.expert_output_norm.scale") else undefined;
-        var expert_norm_w = try scatterHostBytes(self, @as(usize, self.experts_local) * H * 4, struct {
+        var expert_norm_w = try scatterHostBytes(self, &staging, @as(usize, self.experts_local) * H * 4, struct {
             eng: *const Engine,
             t: core.safetensors.Tensor,
             h: usize,
@@ -1467,8 +1507,12 @@ fn loadLayerRangeDistributed(self: *const Engine, io: std.Io, model_dir: []const
         var post_ffn_scale = try bcastF32Tensor(self, if (is_root) try store_opt.?.getLayer(li, "post_ffn_residual.scale") else null, H);
         errdefer post_ffn_scale.free();
 
-        var moe = try distributeMoeLayer(self, io, model_dir, li);
+        var moe = try distributeMoeLayer(self, io, &staging, model_dir, li);
         errdefer moe.deinit();
+
+        if (is_root and (idx == 0 or (idx + 1) % 10 == 0 or idx + 1 == n_layers)) {
+            std.log.info("ergo-stage1 distributed layer {d}/{d} (L{d})", .{ idx + 1, n_layers, li });
+        }
 
         out[idx] = .{
             .layer_idx = li,

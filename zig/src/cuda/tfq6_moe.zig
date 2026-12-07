@@ -1,5 +1,6 @@
 //! CUDA TFQ v6 (`TFQ`) MoE layer upload (EP-in-TP expert slicing, shared-su preservation), discovery, and launch.
 const std = @import("std");
+const builtin = @import("builtin");
 const fmt = @import("tfq3_format.zig");
 const tfq6 = fmt.tfq6;
 const driver = @import("driver.zig");
@@ -213,7 +214,7 @@ pub fn compactMoeSlice(
     count: u32,
 ) !CompactedMoeSlice {
     const has_gate = try shardHasGate(parsed, total_experts);
-    _ = try @import("tfq6_flags.zig").uniformMoe("MoE metadata", parsed.metas);
+    const all_a8 = try @import("tfq6_flags.zig").uniformMoe("MoE metadata", parsed.metas);
     const sliced = try buildMoeMetas(gpa, parsed, total_experts, dims, inter, first, count);
     defer gpa.free(sliced);
 
@@ -222,18 +223,43 @@ pub fn compactMoeSlice(
     const src_susv = std.mem.bytesAsSlice(u16, parsed.bytes[@intCast(h.off_su_sv)..@intCast(h.off_weights)]);
     const src_w = std.mem.bytesAsSlice(u32, parsed.bytes[@intCast(h.off_weights)..][0 .. @as(usize, @intCast(h.total_weight_words)) * 4]);
 
+    const sc_gu: usize = @intCast(tfq6.matScales(inter, dims));
+    const sc_dn: usize = @intCast(tfq6.matScales(dims, inter));
+    var total_w_words: usize = 0;
+    var total_sc_halfs: usize = 0;
+    var total_susv_halfs: usize = 0;
+    for (0..count) |li| {
+        const em = sliced[li];
+        const u_wc: usize = @intCast(try tfq6.tensorU32Words(inter, dims, em.up_rate_x2));
+        const d_wc: usize = @intCast(try tfq6.tensorU32Words(dims, inter, em.down_rate_x2));
+        if (em.hasGate()) {
+            const g_wc: usize = @intCast(try tfq6.tensorU32Words(inter, dims, em.gate_rate_x2));
+            total_w_words += g_wc;
+            total_sc_halfs += sc_gu;
+        }
+        total_w_words += u_wc + d_wc;
+        total_sc_halfs += sc_gu + sc_dn;
+        const shared_gu_su = em.hasGate() and (em.flags & 1) != 0 and (em.flags & 4) != 0 and em.gate_su_off == em.up_su_off;
+        if (em.hasGate() and (em.flags & 1) != 0) total_susv_halfs += dims;
+        if (em.hasGate() and (em.flags & 2) != 0) total_susv_halfs += inter;
+        if ((em.flags & 4) != 0 and !shared_gu_su) total_susv_halfs += dims;
+        if ((em.flags & 8) != 0) total_susv_halfs += inter;
+        if ((em.flags & 16) != 0) total_susv_halfs += inter;
+        if ((em.flags & 32) != 0) total_susv_halfs += dims;
+    }
+
     var own_w: std.ArrayList(u8) = .empty;
     errdefer own_w.deinit(gpa);
+    try own_w.ensureTotalCapacityPrecise(gpa, total_w_words * 4);
     var own_sc: std.ArrayList(u8) = .empty;
     errdefer own_sc.deinit(gpa);
+    try own_sc.ensureTotalCapacityPrecise(gpa, total_sc_halfs * 2);
     var own_susv: std.ArrayList(u8) = .empty;
     errdefer own_susv.deinit(gpa);
+    try own_susv.ensureTotalCapacityPrecise(gpa, total_susv_halfs * 2);
     const own_metas = try gpa.alloc(tfq6.ExpertMeta, count);
     errdefer gpa.free(own_metas);
 
-    const sc_gu: usize = @intCast(tfq6.matScales(inter, dims));
-    const sc_dn: usize = @intCast(tfq6.matScales(dims, inter));
-    const all_a8 = try @import("tfq6_flags.zig").uniformMoe("MoE metadata", parsed.metas);
     for (0..count) |li| {
         const em = sliced[li];
         const u_wc: usize = @intCast(try tfq6.tensorU32Words(inter, dims, em.up_rate_x2));
@@ -242,53 +268,53 @@ pub fn compactMoeSlice(
         if (em.hasGate()) {
             const g_wc: usize = @intCast(try tfq6.tensorU32Words(inter, dims, em.gate_rate_x2));
             nm.gate_word_off = @intCast(own_w.items.len / 4);
-            try own_w.appendSlice(gpa, std.mem.sliceAsBytes(src_w[@intCast(em.gate_word_off)..][0..g_wc]));
+            own_w.appendSliceAssumeCapacity(std.mem.sliceAsBytes(src_w[@intCast(em.gate_word_off)..][0..g_wc]));
         } else {
             nm.gate_word_off = 0;
             nm.gate_rate_x2 = 0;
         }
         nm.up_word_off = @intCast(own_w.items.len / 4);
-        try own_w.appendSlice(gpa, std.mem.sliceAsBytes(src_w[@intCast(em.up_word_off)..][0..u_wc]));
+        own_w.appendSliceAssumeCapacity(std.mem.sliceAsBytes(src_w[@intCast(em.up_word_off)..][0..u_wc]));
         nm.down_word_off = @intCast(own_w.items.len / 4);
-        try own_w.appendSlice(gpa, std.mem.sliceAsBytes(src_w[@intCast(em.down_word_off)..][0..d_wc]));
+        own_w.appendSliceAssumeCapacity(std.mem.sliceAsBytes(src_w[@intCast(em.down_word_off)..][0..d_wc]));
 
         if (em.hasGate()) {
             nm.gate_sc_off = try offset32(own_sc.items.len);
-            try own_sc.appendSlice(gpa, std.mem.sliceAsBytes(src_sc[em.gate_sc_off..][0..sc_gu]));
+            own_sc.appendSliceAssumeCapacity(std.mem.sliceAsBytes(src_sc[em.gate_sc_off..][0..sc_gu]));
         } else nm.gate_sc_off = 0;
         nm.up_sc_off = try offset32(own_sc.items.len);
-        try own_sc.appendSlice(gpa, std.mem.sliceAsBytes(src_sc[em.up_sc_off..][0..sc_gu]));
+        own_sc.appendSliceAssumeCapacity(std.mem.sliceAsBytes(src_sc[em.up_sc_off..][0..sc_gu]));
         nm.down_sc_off = try offset32(own_sc.items.len);
-        try own_sc.appendSlice(gpa, std.mem.sliceAsBytes(src_sc[em.down_sc_off..][0..sc_dn]));
+        own_sc.appendSliceAssumeCapacity(std.mem.sliceAsBytes(src_sc[em.down_sc_off..][0..sc_dn]));
 
         const shared_gu_su = em.hasGate() and (em.flags & 1) != 0 and (em.flags & 4) != 0 and em.gate_su_off == em.up_su_off;
         if (em.hasGate() and (em.flags & 1) != 0) {
             nm.gate_su_off = try offset32(own_susv.items.len);
-            try own_susv.appendSlice(gpa, std.mem.sliceAsBytes(src_susv[em.gate_su_off..][0..dims]));
+            own_susv.appendSliceAssumeCapacity(std.mem.sliceAsBytes(src_susv[em.gate_su_off..][0..dims]));
         } else nm.gate_su_off = 0;
         if (em.hasGate() and (em.flags & 2) != 0) {
             nm.gate_sv_off = try offset32(own_susv.items.len);
-            try own_susv.appendSlice(gpa, std.mem.sliceAsBytes(src_susv[em.gate_sv_off..][0..inter]));
+            own_susv.appendSliceAssumeCapacity(std.mem.sliceAsBytes(src_susv[em.gate_sv_off..][0..inter]));
         } else nm.gate_sv_off = 0;
         if ((em.flags & 4) != 0) {
             if (shared_gu_su) {
                 nm.up_su_off = nm.gate_su_off;
             } else {
                 nm.up_su_off = try offset32(own_susv.items.len);
-                try own_susv.appendSlice(gpa, std.mem.sliceAsBytes(src_susv[em.up_su_off..][0..dims]));
+                own_susv.appendSliceAssumeCapacity(std.mem.sliceAsBytes(src_susv[em.up_su_off..][0..dims]));
             }
         }
         if ((em.flags & 8) != 0) {
             nm.up_sv_off = try offset32(own_susv.items.len);
-            try own_susv.appendSlice(gpa, std.mem.sliceAsBytes(src_susv[em.up_sv_off..][0..inter]));
+            own_susv.appendSliceAssumeCapacity(std.mem.sliceAsBytes(src_susv[em.up_sv_off..][0..inter]));
         }
         if ((em.flags & 16) != 0) {
             nm.down_su_off = try offset32(own_susv.items.len);
-            try own_susv.appendSlice(gpa, std.mem.sliceAsBytes(src_susv[em.down_su_off..][0..inter]));
+            own_susv.appendSliceAssumeCapacity(std.mem.sliceAsBytes(src_susv[em.down_su_off..][0..inter]));
         }
         if ((em.flags & 32) != 0) {
             nm.down_sv_off = try offset32(own_susv.items.len);
-            try own_susv.appendSlice(gpa, std.mem.sliceAsBytes(src_susv[em.down_sv_off..][0..dims]));
+            own_susv.appendSliceAssumeCapacity(std.mem.sliceAsBytes(src_susv[em.down_sv_off..][0..dims]));
         }
         own_metas[li] = nm;
     }
@@ -314,10 +340,18 @@ pub fn uploadMoePathSlice(
     count: u32,
 ) !OwnedMoeLayer {
     var f = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer f.close(io);
+    defer {
+        if (comptime builtin.os.tag == .linux) {
+            _ = std.os.linux.fadvise(f.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
+        }
+        f.close(io);
+    }
     const len: usize = std.math.cast(usize, (try f.stat(io)).size) orelse return error.InvalidTfq6Shard;
     var map = try std.Io.File.MemoryMap.create(io, f, .{ .len = len, .protection = .{ .read = true, .write = false }, .populate = false });
     defer map.destroy(io);
+    if (comptime builtin.os.tag == .linux) {
+        _ = std.os.linux.madvise(map.memory.ptr, map.memory.len, std.os.linux.MADV.SEQUENTIAL);
+    }
     const parsed = try tfq6.validateTfp6Shard(map.memory);
     const a8 = try @import("tfq6_flags.zig").uniformMoe(path, parsed.metas);
     try @import("tfq6_flags.zig").validateMoeBackend(path, parsed.metas, a8, try shardHasGate(parsed, total_experts), total_experts);
