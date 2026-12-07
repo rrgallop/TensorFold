@@ -9,6 +9,21 @@ pub fn build(b: *std.Build) void {
     const shaders_mod = b.createModule(.{
         .root_source_file = b.path("kernels/embed.zig"),
     });
+    const sys_mod = b.createModule(.{
+        .root_source_file = b.path("../../zig/src/platform/sys.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const stage_mod = b.createModule(.{
+        .root_source_file = b.path("../../zig/src/fabric/stage/stage.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "sys", .module = sys_mod },
+        },
+    });
 
     const sme2_flags: []const []const u8 = if (target.result.cpu.arch == .aarch64)
         &.{ "-O3", "-march=armv9.2-a+sme2+bf16" }
@@ -92,6 +107,62 @@ pub fn build(b: *std.Build) void {
     const install_oracle = b.addInstallArtifact(oracle_exe, .{});
     const oracle_step = b.step("ergo-pp2-oracle", "Build Ergo PP=2 synthetic fixture generator and FP64 oracle");
     oracle_step.dependOn(&install_oracle.step);
+
+    const stage0_check_mod = b.createModule(.{
+        .root_source_file = b.path("src/ergo_stage0_check.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "shaders", .module = shaders_mod },
+            .{ .name = "stage", .module = stage_mod },
+        },
+    });
+    stage0_check_mod.addCSourceFile(.{ .file = b.path("src/sme2_bf16.c"), .flags = sme2_flags });
+    stage0_check_mod.addCSourceFile(.{ .file = b.path("src/ergo_ane.m"), .flags = ane_flags });
+    if (clang_rt_osx) |rt| stage0_check_mod.addObjectFile(.{ .cwd_relative = rt });
+    stage0_check_mod.linkSystemLibrary("objc", .{});
+    stage0_check_mod.linkFramework("Metal", .{});
+    stage0_check_mod.linkFramework("CoreML", .{});
+    stage0_check_mod.linkFramework("Foundation", .{});
+    stage0_check_mod.linkFramework("ImageIO", .{});
+    stage0_check_mod.linkFramework("CoreGraphics", .{});
+    stage0_check_mod.linkFramework("CoreFoundation", .{});
+    const stage0_check_exe = b.addExecutable(.{
+        .name = "ergo-stage0-check",
+        .root_module = stage0_check_mod,
+    });
+    const install_stage0_check = b.addInstallArtifact(stage0_check_exe, .{});
+    const stage0_check_step = b.step("ergo-stage0-check", "Build Ergo Stage 0 Metal loopback split checker");
+    stage0_check_step.dependOn(&install_stage0_check.step);
+
+    const stage0_mod = b.createModule(.{
+        .root_source_file = b.path("src/ergo_stage0.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "shaders", .module = shaders_mod },
+            .{ .name = "stage", .module = stage_mod },
+        },
+    });
+    stage0_mod.addCSourceFile(.{ .file = b.path("src/sme2_bf16.c"), .flags = sme2_flags });
+    stage0_mod.addCSourceFile(.{ .file = b.path("src/ergo_ane.m"), .flags = ane_flags });
+    if (clang_rt_osx) |rt| stage0_mod.addObjectFile(.{ .cwd_relative = rt });
+    stage0_mod.linkSystemLibrary("objc", .{});
+    stage0_mod.linkFramework("Metal", .{});
+    stage0_mod.linkFramework("CoreML", .{});
+    stage0_mod.linkFramework("Foundation", .{});
+    stage0_mod.linkFramework("ImageIO", .{});
+    stage0_mod.linkFramework("CoreGraphics", .{});
+    stage0_mod.linkFramework("CoreFoundation", .{});
+    const stage0_exe = b.addExecutable(.{
+        .name = "ergo-stage0",
+        .root_module = stage0_mod,
+    });
+    const install_stage0 = b.addInstallArtifact(stage0_exe, .{});
+    const stage0_step = b.step("ergo-stage0", "Build Ergo Stage 0 Metal client over fabric/stage TCP");
+    stage0_step.dependOn(&install_stage0.step);
 
     const test_step = b.step("test", "Run unit tests");
 

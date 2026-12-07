@@ -959,6 +959,10 @@ pub const Store = struct {
     total_bytes: usize = 0,
 
     pub fn open(a: std.mem.Allocator, ctx: *mtl.Context, dir: []const u8) !?Store {
+        return openRange(a, ctx, dir, 0, std.math.maxInt(usize));
+    }
+
+    pub fn openRange(a: std.mem.Allocator, ctx: *mtl.Context, dir: []const u8, layer_start: usize, layer_end: usize) !?Store {
         const tbl_path = try std.fs.path.join(a, &.{ dir, tables_filename });
         defer a.free(tbl_path);
         const tbl_opt = try MappedFile.map(a, tbl_path);
@@ -1018,6 +1022,9 @@ pub const Store = struct {
         const lut_i8_ref = store.lut_i8_buf.view(0);
 
         for (names) |fname| {
+            if (parseMoeLayerFilename(fname)) |layer_idx| {
+                if (layer_idx < layer_start or layer_idx >= layer_end) continue;
+            }
             const path = try std.fs.path.join(a, &.{ dir, fname });
             defer a.free(path);
             const mf = (try MappedFile.map(a, path)) orelse continue;

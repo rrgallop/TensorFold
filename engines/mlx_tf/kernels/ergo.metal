@@ -618,9 +618,10 @@ struct ErgoAttnParams {
     uint  num_kv_heads;
     uint  ring_size;      // 512+max_rows for local ring buffer, 0 for linear global cache
     uint  sliding_window; // 512 for local layers, 0 for global full causal
-    float scale;          // 1/sqrt(128) (* global_attention_scale for global)
+    float scale;          // 1/sqrt(hd) (* global_attention_scale for global)
     uint  is_tree;        // 1 = tree verification using positions[] & 128-bit tree_masks[]
     uint  base_pos;       // KV slot of tree root (node 0)
+    uint  head_dim;       // <= 128, multiple of 4 (0 treated as 128)
 };
 
 kernel void ergo_flash_attn(
@@ -636,22 +637,23 @@ kernel void ergo_flash_attn(
     ushort sg                     [[simdgroup_index_in_threadgroup]],
     ushort lane                   [[thread_index_in_simdgroup]]
 ) {
-    constexpr uint H128 = 128u;
+    const uint hd = (p.head_dim != 0u) ? p.head_dim : 128u;
     uint head = grp.x;
     uint row = grp.y;
     if (head >= p.num_heads || row >= p.rows) return;
 
     uint kv_head = head / (p.num_heads / p.num_kv_heads);
-    const device bfloat* q_ptr = q_in + (ulong(row) * p.num_heads + head) * H128;
+    const device bfloat* q_ptr = q_in + (ulong(row) * p.num_heads + head) * hd;
     const uint d4 = uint(lane) * 4u;
-    const float4 qv = float4(*(const device bfloat4*)(q_ptr + d4)) * (p.scale * 1.4426950408889634f);
+    const bool in_hd = (d4 < hd);
+    const float4 qv = in_hd ? (float4(*(const device bfloat4*)(q_ptr + d4)) * (p.scale * 1.4426950408889634f)) : float4(0.0f);
 
     float m_val = -INFINITY;
     float l_val = 0.0f;
     float4 acc = float4(0.0f);
 
-    ulong kv_stride = ulong(p.num_kv_heads) * H128;
-    ulong kh_off = ulong(kv_head) * H128 + d4;
+    ulong kv_stride = ulong(p.num_kv_heads) * hd;
+    ulong kh_off = ulong(kv_head) * hd + d4;
     uint total_seq = seq_lens[row];
     uint logical_seq = (p.is_tree != 0u) ? (positions[row] + 1u) : total_seq;
     uint sw_start = (p.sliding_window != 0u && logical_seq > p.sliding_window)
@@ -662,9 +664,9 @@ kernel void ergo_flash_attn(
         for (uint t = sw_start + uint(sg); t < total_seq; t += 8u) {
             uint slot = (p.ring_size != 0u) ? (t % p.ring_size) : t;
             ulong base = ulong(slot) * kv_stride + kh_off;
-            float4 kv = float4(*(const device bfloat4*)(k_cache + base));
+            float4 kv = in_hd ? float4(*(const device bfloat4*)(k_cache + base)) : float4(0.0f);
             float score = simd_sum(dot(qv, kv));
-            float4 vv = float4(*(const device bfloat4*)(v_cache + base));
+            float4 vv = in_hd ? float4(*(const device bfloat4*)(v_cache + base)) : float4(0.0f);
             if (score > m_val) {
                 float alpha = (m_val == -INFINITY) ? 0.0f : fast::exp2(m_val - score);
                 l_val = fma(l_val, alpha, 1.0f);
@@ -682,9 +684,9 @@ kernel void ergo_flash_attn(
         for (uint t = sw_start + uint(sg); t < p.base_pos; t += 8u) {
             uint slot = (p.ring_size != 0u) ? (t % p.ring_size) : t;
             ulong base = ulong(slot) * kv_stride + kh_off;
-            float4 kv = float4(*(const device bfloat4*)(k_cache + base));
+            float4 kv = in_hd ? float4(*(const device bfloat4*)(k_cache + base)) : float4(0.0f);
             float score = simd_sum(dot(qv, kv));
-            float4 vv = float4(*(const device bfloat4*)(v_cache + base));
+            float4 vv = in_hd ? float4(*(const device bfloat4*)(v_cache + base)) : float4(0.0f);
             if (score > m_val) {
                 float alpha = (m_val == -INFINITY) ? 0.0f : fast::exp2(m_val - score);
                 l_val = fma(l_val, alpha, 1.0f);
@@ -705,9 +707,9 @@ kernel void ergo_flash_attn(
             uint t = p.base_pos + d;
             uint slot = (p.ring_size != 0u) ? (t % p.ring_size) : t;
             ulong base = ulong(slot) * kv_stride + kh_off;
-            float4 kv = float4(*(const device bfloat4*)(k_cache + base));
+            float4 kv = in_hd ? float4(*(const device bfloat4*)(k_cache + base)) : float4(0.0f);
             float score = simd_sum(dot(qv, kv));
-            float4 vv = float4(*(const device bfloat4*)(v_cache + base));
+            float4 vv = in_hd ? float4(*(const device bfloat4*)(v_cache + base)) : float4(0.0f);
             if (score > m_val) {
                 float alpha = (m_val == -INFINITY) ? 0.0f : fast::exp2(m_val - score);
                 l_val = fma(l_val, alpha, 1.0f);
@@ -747,8 +749,8 @@ kernel void ergo_flash_attn(
     ERGO_UNROLL for (uint s = 0u; s < 8u; ++s) {
         o = fma(tg_acc[s][lane], float4(w[s]), o);
     }
-    device bfloat* out_ptr = out + (ulong(row) * p.num_heads + head) * H128;
-    *(device bfloat4*)(out_ptr + d4) = bfloat4(o * inv_l);
+    device bfloat* out_ptr = out + (ulong(row) * p.num_heads + head) * hd;
+    if (in_hd) *(device bfloat4*)(out_ptr + d4) = bfloat4(o * inv_l);
 }
 
 // ============================================================================
@@ -1183,6 +1185,107 @@ kernel void ergo_residual_norm_fast_w8(
 ) {
     threadgroup float sbuf[32];
     ergo_residual_norm_fast_impl<true>(branch, shared, shared_scale, post_w, res_ab, next_w, residual, next_input, p, w8_x_i8, w8_x_sc, sbuf, gid, tid, sg, lane);
+}
+
+// Standalone FP32 residual RMSNorm -> BF16 (+ optional W8 X quant) using the exact 1024-thread
+// float4 FMA reduction order of ergo_residual_norm_fast_impl for 0-ULP stage-boundary parity.
+struct ErgoStageNormParams {
+    uint  rows;
+    uint  hidden;
+    float eps;
+    uint  pad0;
+};
+
+template <bool WRITE_W8>
+inline void ergo_rms_norm_f32_to_bf16_impl(
+    const device float* residual,
+    const device float* next_w,
+    device bfloat* next_input,
+    constant ErgoStageNormParams& p,
+    device int8_t* w8_x_i8,
+    device float* w8_x_sc,
+    threadgroup float* sbuf,
+    uint2 gid,
+    ushort tid,
+    ushort sg,
+    ushort lane
+) {
+    uint row = gid.y;
+    if (row >= p.rows) return;
+    uint H = p.hidden;
+    ulong row_off = ulong(row) * H;
+    uint n4 = H >> 2;
+
+    const device float4* res4 = (const device float4*)(residual + row_off);
+    const device float4* nw4  = (const device float4*)next_w;
+    device vec<bfloat, 4>* nxt4 = (device vec<bfloat, 4>*)(next_input + row_off);
+
+    uint idx0 = uint(tid);
+    uint idx1 = uint(tid) + 1024u;
+    float4 rv0 = (idx0 < n4) ? res4[idx0] : float4(0.0f);
+    float4 rv1 = (idx1 < n4) ? res4[idx1] : float4(0.0f);
+
+    float4 sqr = float4(0.0f);
+    if (idx0 < n4) sqr = fma(rv0, rv0, sqr);
+    if (idx1 < n4) sqr = fma(rv1, rv1, sqr);
+
+    float inv_r = rsqrt(ergo_tg_sum_1024((sqr.x + sqr.y) + (sqr.z + sqr.w), sbuf, sg, lane) / float(H) + p.eps);
+    vec<bfloat, 4> o0 = (idx0 < n4) ? vec<bfloat, 4>(rv0 * inv_r * nw4[idx0]) : vec<bfloat, 4>(float4(0.0f));
+    vec<bfloat, 4> o1 = (idx1 < n4) ? vec<bfloat, 4>(rv1 * inv_r * nw4[idx1]) : vec<bfloat, 4>(float4(0.0f));
+    if (idx0 < n4) nxt4[idx0] = o0;
+    if (idx1 < n4) nxt4[idx1] = o1;
+
+    if (WRITE_W8) {
+        float4 f0 = float4(o0);
+        float4 f1 = float4(o1);
+        float amax = max(
+            max(max(fabs(f0.x), fabs(f0.y)), max(fabs(f0.z), fabs(f0.w))),
+            max(max(fabs(f1.x), fabs(f1.y)), max(fabs(f1.z), fabs(f1.w)))
+        );
+        float rmax = ergo_tg_max_1024(amax, sbuf, sg, lane);
+        float sc  = (rmax > 0.0f) ? (rmax / 127.0f) : 0.0f;
+        float inv = (rmax > 0.0f) ? (127.0f / rmax) : 0.0f;
+        if (tid == 0u) w8_x_sc[row] = sc;
+        device char4* q4 = (device char4*)(w8_x_i8 + row_off);
+        if (idx0 < n4) {
+            float4 q0 = clamp(rint(f0 * inv), float4(-127.0f), float4(127.0f));
+            q4[idx0] = char4(int8_t(q0.x), int8_t(q0.y), int8_t(q0.z), int8_t(q0.w));
+        }
+        if (idx1 < n4) {
+            float4 q1 = clamp(rint(f1 * inv), float4(-127.0f), float4(127.0f));
+            q4[idx1] = char4(int8_t(q1.x), int8_t(q1.y), int8_t(q1.z), int8_t(q1.w));
+        }
+    }
+}
+
+kernel void ergo_rms_norm_f32_to_bf16(
+    const device float* residual      [[buffer(0)]],
+    const device float* next_w        [[buffer(1)]],
+    device bfloat* next_input         [[buffer(2)]],
+    constant ErgoStageNormParams& p   [[buffer(3)]],
+    uint2 gid                         [[threadgroup_position_in_grid]],
+    ushort tid                        [[thread_index_in_threadgroup]],
+    ushort sg                         [[simdgroup_index_in_threadgroup]],
+    ushort lane                       [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sbuf[32];
+    ergo_rms_norm_f32_to_bf16_impl<false>(residual, next_w, next_input, p, nullptr, nullptr, sbuf, gid, tid, sg, lane);
+}
+
+kernel void ergo_rms_norm_f32_to_bf16_w8(
+    const device float* residual      [[buffer(0)]],
+    const device float* next_w        [[buffer(1)]],
+    device bfloat* next_input         [[buffer(2)]],
+    constant ErgoStageNormParams& p   [[buffer(3)]],
+    device int8_t* w8_x_i8            [[buffer(4)]],
+    device float* w8_x_sc             [[buffer(5)]],
+    uint2 gid                         [[threadgroup_position_in_grid]],
+    ushort tid                        [[thread_index_in_threadgroup]],
+    ushort sg                         [[simdgroup_index_in_threadgroup]],
+    ushort lane                       [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sbuf[32];
+    ergo_rms_norm_f32_to_bf16_impl<true>(residual, next_w, next_input, p, w8_x_i8, w8_x_sc, sbuf, gid, tid, sg, lane);
 }
 
 // Parallel Router Stage 1: Grid threadgroups((n_experts + 3) / 4, rows, 1) of 128 threads (4 simdgroups).
@@ -2717,22 +2820,23 @@ kernel void ergo_flash_attn_batched(
     ushort sg                             [[simdgroup_index_in_threadgroup]],
     ushort lane                           [[thread_index_in_simdgroup]]
 ) {
-    constexpr uint H128 = 128u;
+    const uint hd = (p.head_dim != 0u) ? p.head_dim : 128u;
     uint head = grp.x;
     uint row = grp.y;
     if (head >= p.num_heads || row >= p.rows) return;
 
     uint kv_head = head / (p.num_heads / p.num_kv_heads);
-    const device bfloat* q_ptr = q_in + (ulong(row) * p.num_heads + head) * H128;
+    const device bfloat* q_ptr = q_in + (ulong(row) * p.num_heads + head) * hd;
     const uint d4 = uint(lane) * 4u;
-    const float4 qv = float4(*(const device bfloat4*)(q_ptr + d4)) * (p.scale * 1.4426950408889634f);
+    const bool in_hd = (d4 < hd);
+    const float4 qv = in_hd ? (float4(*(const device bfloat4*)(q_ptr + d4)) * (p.scale * 1.4426950408889634f)) : float4(0.0f);
 
     float m_val = -INFINITY;
     float l_val = 0.0f;
     float4 acc = float4(0.0f);
 
-    ulong kv_stride = ulong(p.num_kv_heads) * H128;
-    ulong kh_off = ulong(kv_head) * H128 + d4;
+    ulong kv_stride = ulong(p.num_kv_heads) * hd;
+    ulong kh_off = ulong(kv_head) * hd + d4;
     ErgoRowKvDesc d = row_descs[row];
     uint total_seq = d.seq_len;
     uint sw_start = (p.sliding_window != 0u && total_seq > p.sliding_window)
@@ -2743,9 +2847,9 @@ kernel void ergo_flash_attn_batched(
             ? (d.local_base + (t % d.local_ring))
             : ((t < d.prefix_len) ? t : (d.suffix_base + (t - d.prefix_len)));
         ulong base = ulong(slot) * kv_stride + kh_off;
-        float4 kv = float4(*(const device bfloat4*)(k_cache + base));
+        float4 kv = in_hd ? float4(*(const device bfloat4*)(k_cache + base)) : float4(0.0f);
         float score = simd_sum(dot(qv, kv));
-        float4 vv = float4(*(const device bfloat4*)(v_cache + base));
+        float4 vv = in_hd ? float4(*(const device bfloat4*)(v_cache + base)) : float4(0.0f);
         if (score > m_val) {
             float alpha = (m_val == -INFINITY) ? 0.0f : fast::exp2(m_val - score);
             l_val = fma(l_val, alpha, 1.0f);
@@ -2784,8 +2888,8 @@ kernel void ergo_flash_attn_batched(
     ERGO_UNROLL for (uint s = 0u; s < 8u; ++s) {
         o = fma(tg_acc[s][lane], float4(w[s]), o);
     }
-    device bfloat* out_ptr = out + (ulong(row) * p.num_heads + head) * H128;
-    *(device bfloat4*)(out_ptr + d4) = bfloat4(o * inv_l);
+    device bfloat* out_ptr = out + (ulong(row) * p.num_heads + head) * hd;
+    if (in_hd) *(device bfloat4*)(out_ptr + d4) = bfloat4(o * inv_l);
 }
 
 // Multi-slot batched GQA 8:1 Split-KV FlashAttention for Global NoPE (INT8 or BF16 KV).

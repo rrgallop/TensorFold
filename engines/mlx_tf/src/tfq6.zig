@@ -690,7 +690,23 @@ pub const Store = struct {
     moe_layers: std.AutoHashMapUnmanaged(u32, MoeLayer) = .empty,
     total_bytes: usize = 0,
 
+    pub fn hasAnyShards(a: std.mem.Allocator, dir: []const u8) bool {
+        const names = listTffp6Files(a, dir) catch return false;
+        defer {
+            for (names) |n| a.free(n);
+            a.free(names);
+        }
+        for (names) |fname| {
+            if (parseMoeLayerFilename(fname) != null) return true;
+        }
+        return false;
+    }
+
     pub fn open(a: std.mem.Allocator, ctx: *mtl.Context, dir: []const u8) !?Store {
+        return openRange(a, ctx, dir, 0, std.math.maxInt(usize));
+    }
+
+    pub fn openRange(a: std.mem.Allocator, ctx: *mtl.Context, dir: []const u8, layer_start: usize, layer_end: usize) !?Store {
         const names = try listTffp6Files(a, dir);
         defer {
             for (names) |n| a.free(n);
@@ -704,6 +720,7 @@ pub const Store = struct {
 
         for (names) |fname| {
             const layer_idx = parseMoeLayerFilename(fname) orelse continue;
+            if (layer_idx < layer_start or layer_idx >= layer_end) continue;
             const path = try std.fs.path.join(a, &.{ dir, fname });
             defer a.free(path);
             const mf = (try MappedFile.map(a, path)) orelse continue;

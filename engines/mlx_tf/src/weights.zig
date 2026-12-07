@@ -347,6 +347,13 @@ pub const LayerWeights = struct {
     ergo: ErgoLayerWeights = undefined,
 };
 
+pub const LoadOptions = struct {
+    layer_start: usize = 0,
+    layer_end: ?usize = null,
+    load_embed: bool = true,
+    load_head: bool = true,
+};
+
 pub const ModelWeights = struct {
     a: std.mem.Allocator,
     buffers: std.ArrayList(Buffer) = .empty,
@@ -359,6 +366,7 @@ pub const ModelWeights = struct {
     tfq3_store: ?tfq3_mod.Store = null,
     tfq5_store: ?tfq5_mod.Store = null,
     tfq6_store: ?tfq6_mod.Store = null,
+    ergo_use_w8_dense: bool = false,
 
     pub fn isPureQk4(self: *const ModelWeights, c: ModelConfig) bool {
         if (self.tfq3_store != null or self.tfq5_store != null or self.tfq6_store != null or c.arch == .ergo) return false;
@@ -391,6 +399,12 @@ pub const ModelWeights = struct {
     }
 
     pub fn load(a: std.mem.Allocator, ctx: *mtl.Context, c: ModelConfig, model_dir: []const u8) !ModelWeights {
+        return loadWithOptions(a, ctx, c, model_dir, .{});
+    }
+
+    pub fn loadWithOptions(a: std.mem.Allocator, ctx: *mtl.Context, c: ModelConfig, model_dir: []const u8, opts: LoadOptions) !ModelWeights {
+        const l_start: usize = @min(opts.layer_start, c.num_layers);
+        const l_end: usize = @min(c.num_layers, opts.layer_end orelse c.num_layers);
         if (c.arch != .ergo and !preferBf16() and c.moe_style != .swiglu_softmax and !c.is_gemma and !c.use_mla and !c.has_post_norms and !c.is_lfm and c.quant_format == .affine and c.bits == 4 and c.group_size == 64) {
             if (pcache.tryLoad(a, ctx, c, model_dir)) |cached| {
                 return cached;
@@ -398,10 +412,20 @@ pub const ModelWeights = struct {
         }
 
         const tfq3_opt = try tfq3_mod.Store.open(a, ctx, model_dir);
-        var tfq5_opt = try tfq5_mod.Store.open(a, ctx, model_dir);
+        var tfq5_opt = if (c.arch == .ergo)
+            try tfq5_mod.Store.openRange(a, ctx, model_dir, l_start, l_end)
+        else
+            try tfq5_mod.Store.open(a, ctx, model_dir);
         errdefer if (tfq5_opt) |*t5| t5.deinit();
-        var tfq6_opt = try tfq6_mod.Store.open(a, ctx, model_dir);
+        var tfq6_opt = if (c.arch == .ergo)
+            try tfq6_mod.Store.openRange(a, ctx, model_dir, l_start, l_end)
+        else
+            try tfq6_mod.Store.open(a, ctx, model_dir);
         errdefer if (tfq6_opt) |*t6| t6.deinit();
+        const has_any_t6 = if (c.arch == .ergo)
+            (tfq6_opt != null or c.quant_format == .tfq6 or tfq6_mod.Store.hasAnyShards(a, model_dir))
+        else
+            (tfq6_opt != null);
         var ckpt = try st.Checkpoint.openDir(a, model_dir);
         defer ckpt.close();
 
@@ -428,7 +452,7 @@ pub const ModelWeights = struct {
         const keep_bf16 = preferBf16() or c.has_quant_config or (ts_ptr != null) or (t5_ptr != null) or (t6_ptr != null);
 
         if (c.arch == .ergo) {
-            try loadErgo(&w, ctx, c, &ckpt, t5_ptr, t6_ptr);
+            try loadErgo(&w, ctx, c, &ckpt, t5_ptr, t6_ptr, has_any_t6, opts);
             return w;
         }
         if (c.arch == .nemotron_h) {
@@ -2512,7 +2536,12 @@ fn loadErgo(
     ckpt: *const st.Checkpoint,
     t5_ptr: ?*const tfq5_mod.Store,
     t6_ptr: ?*const tfq6_mod.Store,
+    has_any_t6: bool,
+    opts: LoadOptions,
 ) !void {
+    const l_start: usize = @min(opts.layer_start, c.num_layers);
+    const l_end: usize = @min(c.num_layers, opts.layer_end orelse c.num_layers);
+
     const prefix: []const u8 = if (ckpt.getOptional("model.layers.0.attention_norm.weight") != null)
         "model."
     else
@@ -2521,15 +2550,16 @@ fn loadErgo(
     // On-load in-memory lossless W8 dense backbone for Metal 4 TFQ6 Ergo (zero disk weight changes!):
     // Halves dense DRAM traffic (41.6 -> ~20.8 GB), frees ~20.8 GiB RAM, enables 191-222 TOPS W8A8 NAX prefill
     // and 0-ULP exact ReLU^2 sparse neuron-skipping on shared_down / L00_down. Set ERGO_DENSE_BF16=1 for BF16 ref!
-    const use_w8_dense = (t6_ptr != null) and ctx.has_metal4 and !envTruthy("ERGO_DENSE_BF16") and !preferBf16();
+    const use_w8_dense = has_any_t6 and ctx.has_metal4 and !envTruthy("ERGO_DENSE_BF16") and !preferBf16();
     const use_w8_down = use_w8_dense and !envTruthy("ERGO_W8_DOWN_BF16");
     const use_w8_lmhead = use_w8_dense and !envTruthy("ERGO_W8_LMHEAD_BF16");
+    w.ergo_use_w8_dense = use_w8_dense;
 
     var jobs: std.ArrayList(ErgoCopyJob) = .empty;
     defer jobs.deinit(w.a);
 
     // 1. Token embeddings (F32 -> kept F32 so residual stream stays FP32; parallel chunked memcpy!)
-    {
+    if (opts.load_embed) {
         const ew = getPrefixedOpt(ckpt, prefix, "tok_embeddings.weight") orelse
             try getPrefixed(ckpt, prefix, "embed_tokens.weight");
         const buf = try allocTracked(w, ctx, align64(ew.bytes.len));
@@ -2552,7 +2582,7 @@ fn loadErgo(
     }
 
     // 2. Final RMSNorm (F32) & LM Head (`output.weight` W8A16, BF16, or TFQ5; parallel chunked load!)
-    {
+    if (opts.load_head) {
         const fn_t = getPrefixedOpt(ckpt, prefix, "norm.weight") orelse try ckpt.get("norm.weight");
         const fnbuf = try allocTracked(w, ctx, align64(c.hidden_size * 4));
         var off: usize = 0;
@@ -2574,7 +2604,7 @@ fn loadErgo(
         );
     }
 
-    // 3. Per-layer weights (`L00` dense ReLU^2, `L01..L63` MoE + shared expert)
+    // 3. Per-layer weights (`L00` dense ReLU^2, `L01..L63` MoE + shared expert) for [l_start..l_end)
     const H = c.hidden_size;
     const hd = c.head_dim;
     const qkv_out = c.num_heads * hd + 2 * c.num_kv_heads * hd;
@@ -2600,6 +2630,7 @@ fn loadErgo(
                 .is_moe = is_moe,
             },
         };
+        if (li < l_start or li >= l_end) continue;
         const el = &w.layers[li].ergo;
 
         // Layer norms, precomputed spherical (alpha, beta), and exact F32 expert_output_norm.scale!

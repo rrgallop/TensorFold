@@ -19,6 +19,7 @@ struct ErgoAttnParams {
     float scale;          // 1/sqrt(128) (* global_attention_scale for global)
     uint  is_tree;
     uint  base_pos;
+    uint  head_dim;
 };
 
 // Exact 16 KiB union: during Q@K^T holds float s[32][128] (512 B/row);

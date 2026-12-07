@@ -1153,6 +1153,14 @@ const ErgoAttnParams = extern struct {
     scale: f32,
     is_tree: u32 = 0,
     base_pos: u32 = 0,
+    head_dim: u32 = 128,
+};
+
+const ErgoStageNormParams = extern struct {
+    rows: u32,
+    hidden: u32,
+    eps: f32,
+    pad0: u32 = 0,
 };
 
 const ErgoGqaSplitParams = extern struct {
@@ -1274,6 +1282,8 @@ const ErgoPipes = struct {
     router_topk_bucket_work_items: Pipeline,
     kv_compact_inplace: Pipeline,
     f32_to_bf16: Pipeline,
+    rms_norm_f32_bf16: Pipeline,
+    rms_norm_f32_bf16_w8: Pipeline,
 
     fn compile(ctx: *mtl.Context) !ErgoPipes {
         const lib = try ctx.compileSource(shaders.ergo, .precise);
@@ -1333,6 +1343,8 @@ const ErgoPipes = struct {
             .router_topk_bucket_work_items = try ctx.makePipeline(lib, "ergo_router_topk_bucket_work_items"),
             .kv_compact_inplace = try ctx.makePipeline(lib, "ergo_kv_compact_inplace"),
             .f32_to_bf16 = try ctx.makePipeline(lib, "ergo_f32_to_bf16"),
+            .rms_norm_f32_bf16 = try ctx.makePipeline(lib, "ergo_rms_norm_f32_to_bf16"),
+            .rms_norm_f32_bf16_w8 = try ctx.makePipeline(lib, "ergo_rms_norm_f32_to_bf16_w8"),
         };
     }
 
@@ -1375,6 +1387,8 @@ const ErgoPipes = struct {
         self.router_topk_bucket_work_items.deinit();
         self.kv_compact_inplace.deinit();
         self.f32_to_bf16.deinit();
+        self.rms_norm_f32_bf16.deinit();
+        self.rms_norm_f32_bf16_w8.deinit();
         self.lib.deinit();
     }
 };
@@ -2118,6 +2132,18 @@ pub const Pipelines = struct {
     }
 };
 
+pub const StageHop = struct {
+    ctx: *anyopaque,
+    give: *const fn (ctx: *anyopaque, rows: usize, bytes: []const u8) anyerror!void,
+    take: *const fn (ctx: *anyopaque, rows: usize, bytes: []u8) anyerror!void,
+};
+
+pub const StageTiming = struct {
+    stage0_mac_ms: f64 = 0,
+    remote_ms: f64 = 0,
+    give_ms: f64 = 0,
+};
+
 pub const Options = struct {
     max_rows: u32 = 128,
     max_context: u32 = 8192,
@@ -2125,6 +2151,10 @@ pub const Options = struct {
     capture_taps: bool = false,
     ergo_kv_i8: bool = false,
     max_ergo_slots: u32 = 1,
+    layer_start: usize = 0,
+    layer_end: ?usize = null,
+    load_embed: bool = true,
+    load_head: bool = true,
 };
 
 pub const PassTiming = struct {
@@ -2287,6 +2317,12 @@ pub const Model = struct {
     tape_capture: bool = false,
     auto_api: bool = true,
     last_timing: PassTiming = .{},
+    layer_start: usize = 0,
+    layer_end: usize = 0,
+    has_embed: bool = true,
+    has_head: bool = true,
+    stage_hop: ?StageHop = null,
+    last_stage_timing: StageTiming = .{},
 
     pub const max_splits: u32 = 32;
     pub var use_qmv_1: bool = true;
@@ -2303,7 +2339,15 @@ pub const Model = struct {
 
     pub fn init(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, opts: Options) !Model {
         const c = try ModelConfig.load(a, model_dir);
-        var w = try ModelWeights.load(a, ctx, c, model_dir);
+        const l_start: usize = if (c.arch == .ergo) opts.layer_start else 0;
+        const l_end: usize = if (c.arch == .ergo) @min(c.num_layers, opts.layer_end orelse c.num_layers) else c.num_layers;
+        if (c.arch == .ergo and l_start >= l_end) return error.InvalidLayerRange;
+        var w = try ModelWeights.loadWithOptions(a, ctx, c, model_dir, .{
+            .layer_start = l_start,
+            .layer_end = l_end,
+            .load_embed = opts.load_embed,
+            .load_head = opts.load_head,
+        });
         errdefer w.deinit();
         var p = try Pipelines.compile(ctx, c.arch, w.tfq3_store != null, w.tfq5_store != null, w.tfq6_store != null, c.moe_style == .swiglu_softmax);
         errdefer p.deinit();
@@ -2474,6 +2518,10 @@ pub const Model = struct {
             .splice_idx_buf = undefined,
             .mamba_state_stride = align256(c.mamba_num_heads * c.mamba_head_dim * c.ssm_state_size * 4),
             .mamba_hist_stride = align256(3 * c.mambaConvDim() * 2),
+            .layer_start = l_start,
+            .layer_end = l_end,
+            .has_embed = opts.load_embed,
+            .has_head = opts.load_head,
         };
         errdefer m.freeScratch();
 
@@ -2507,15 +2555,15 @@ pub const Model = struct {
 
         // Batched logits & argmax buffers (prefill computes only last-row logits; verify uses <= 64 rows)
         const max_logit_rows: usize = if (c.arch == .ergo) @min(@as(usize, max_rows), 64) else @as(usize, max_rows);
-        const argmax_slots = @max(max_logit_rows * chunks, w.lm_head.tiles32());
-        m.logits_buf = try m.allocScratch(max_logit_rows * c.vocab_size * 2);
-        m.argmax_val_buf = try m.allocScratch(argmax_slots * 4);
-        m.argmax_idx_buf = try m.allocScratch(argmax_slots * 4);
+        const argmax_slots = if (opts.load_head) @max(max_logit_rows * chunks, w.lm_head.tiles32()) else 1;
+        m.logits_buf = try m.allocScratch(if (opts.load_head) max_logit_rows * c.vocab_size * 2 else 256);
+        m.argmax_val_buf = try m.allocScratch(@max(@as(usize, 256), argmax_slots * 4));
+        m.argmax_idx_buf = try m.allocScratch(@max(@as(usize, 256), argmax_slots * 4));
         m.out_tok_buf = try m.allocScratch(@as(usize, max_rows) * 4);
         m.out_val_buf = try m.allocScratch(@as(usize, max_rows) * 4);
 
         const n_lin = c.numLinearLayers();
-        const n_full = if (c.arch == .ergo) c.numErgoGlobalLayers() else c.numFullLayers();
+        const n_full = if (c.arch == .ergo) c.numErgoGlobalLayersInRange(l_start, l_end) else c.numFullLayers();
         m.gdn_verify_buf = try m.allocScratch(@max(@as(usize, 256), n_lin * gdn_vl.layer_stride));
         m.gdn_state_buf = try m.allocScratch(@max(@as(usize, 256), n_lin * m.gdn_state_stride));
         m.gdn_hist_buf = try m.allocScratch(@max(@as(usize, 256), n_lin * m.gdn_hist_stride));
@@ -2579,7 +2627,7 @@ pub const Model = struct {
         const tfq6_max_tiles: usize = if (tfq6_max_slots > 0) (tfq6_max_slots + 15) / 16 + c.n_routed_experts + 1 else 0;
         m.tfq6_tiles_buf = try m.allocScratch(@max(@as(usize, 256), tfq6_max_tiles * @sizeOf(tfq6_mod.MoeTile)));
         m.tfq6_slots_buf = try m.allocScratch(@max(@as(usize, 256), tfq6_max_slots * 4));
-        const n_ergo_local = c.numErgoLocalLayers();
+        const n_ergo_local = c.numErgoLocalLayersInRange(l_start, l_end);
         m.ergo_local_k_buf = try m.allocScratch(@max(@as(usize, 256), n_ergo_local * m.ergo_local_kv_stride));
         m.ergo_local_v_buf = try m.allocScratch(@max(@as(usize, 256), n_ergo_local * m.ergo_local_kv_stride));
         m.ergo_row_kv_descs_buf = try m.allocScratch(@max(@as(usize, 256), if (is_ergo) @as(usize, max_rows) * @sizeOf(ErgoRowKvDesc) else 0));
@@ -2590,7 +2638,7 @@ pub const Model = struct {
         m.ergo_kv_deq_v_buf = try m.allocScratch(@max(@as(usize, 256), deq_kv_bytes));
         m.ergo_gqa_partial_acc_buf = try m.allocScratch(@max(@as(usize, 256), if (is_ergo) 16 * 32 * c.num_heads * c.head_dim * 4 else 0));
         m.ergo_gqa_partial_ml_buf = try m.allocScratch(@max(@as(usize, 256), if (is_ergo) 16 * 32 * c.num_heads * 8 else 0));
-        const has_w8_dense = is_ergo and (w.tfq6_store != null);
+        const has_w8_dense = is_ergo and w.ergo_use_w8_dense;
         const w8_max_k: usize = @max(c.hidden_size, @max(c.moe_shared_intermediate_size, c.first_dense_intermediate_size));
         m.w8_x_i8_buf = try m.allocScratch(@max(@as(usize, 256), if (has_w8_dense) (@as(usize, max_rows) + 128) * w8_max_k else 0));
         m.w8_x_sc_buf = try m.allocScratch(@max(@as(usize, 256), if (has_w8_dense) (@as(usize, max_rows) + 128) * 4 else 0));
@@ -2968,8 +3016,8 @@ pub const Model = struct {
         if (!contiguous) {
             if (c.arch == .ergo) {
                 const ep = self.p.ergo.?;
-                const n_local: u32 = @intCast(c.numErgoLocalLayers());
-                const n_global: u32 = @intCast(c.numErgoGlobalLayers());
+                const n_local: u32 = @intCast(c.numErgoLocalLayersInRange(self.layer_start, self.layer_end));
+                const n_global: u32 = @intCast(c.numErgoGlobalLayersInRange(self.layer_start, self.layer_end));
                 if (n_local > 0) {
                     const local_row_u4: u32 = @intCast((c.num_kv_heads * c.head_dim * 2) / 16);
                     enc.setPipeline(ep.kv_compact_inplace);
@@ -3080,7 +3128,7 @@ pub const Model = struct {
         if (self.c.arch != .ergo or prefix_len == 0 or src_slot == dst_slot) return;
         std.debug.assert(src_slot < self.ergo_max_slots and dst_slot < self.ergo_max_slots);
         const ep = self.p.ergo.?;
-        const n_local: u32 = @intCast(self.c.numErgoLocalLayers());
+        const n_local: u32 = @intCast(self.c.numErgoLocalLayersInRange(self.layer_start, self.layer_end));
         if (n_local == 0) return;
         const win: u32 = @min(prefix_len, @as(u32, @intCast(self.c.local_attention_window)));
         const start_pos: u32 = prefix_len - win;
@@ -5390,9 +5438,12 @@ pub const Model = struct {
     ) !void {
         const c = self.c;
         const ep = self.p.ergo.?;
-        const commit_every: usize = if (self.ctx.isMetal4() and c.num_layers >= 48) 8 else c.num_layers;
+        const l_start = self.layer_start;
+        const l_end = self.layer_end;
+        const commit_every: usize = if (self.ctx.isMetal4() and (l_end - l_start) >= 48) 8 else (l_end - l_start);
         const H: u32 = @intCast(c.hidden_size);
         const hd: u32 = @intCast(c.head_dim);
+        const res_byte_len: usize = @as(usize, rows) * H * 4;
         const qkv_stride: u32 = @intCast(c.num_heads * c.head_dim + 2 * c.num_kv_heads * c.head_dim);
         const local_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(c.head_dim)));
         const global_scale: f32 = local_scale * c.global_attention_scale;
@@ -5405,31 +5456,61 @@ pub const Model = struct {
         self.ane_last_row_start = 0;
         self.ane_last_n_rows = 0;
 
+        if (l_start > 0) {
+            const hop = self.stage_hop orelse return error.MissingStageHop;
+            try hop.take(hop.ctx, rows, self.ergo_res_buf.ptr[0..res_byte_len]);
+        }
+
         var cb = self.ctx.beginCommandBuffer();
         var enc = cb.beginCompute();
+        var w8_x_prequant_valid = false;
 
-        // 1. F32 Token Embedding -> FP32 residual stream + Layer 0 attention_norm -> BF16 normed_buf
-        enc.setPipeline(ep.embed_norm);
-        enc.setBuffer(self.tokens_buf, 0, 0);
-        enc.setRef(self.w.embed.codes, 1);
-        enc.setRef(self.w.layers[0].ergo.attention_norm, 2);
-        enc.setBuffer(self.ergo_res_buf, 0, 3);
-        enc.setBuffer(self.normed_buf, 0, 4);
-        enc.setValue(ErgoEmbedParams{
-            .rows = rows,
-            .hidden = H,
-            .embed_dtype = @intFromEnum(self.w.embed.sb_dtype),
-            .eps = c.rms_eps,
-        }, 5);
-        enc.dispatchGroups(.{ .width = 1, .height = rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
-        enc.barrier();
+        if (l_start == 0) {
+            // 1. F32 Token Embedding -> FP32 residual stream + Layer 0 attention_norm -> BF16 normed_buf
+            enc.setPipeline(ep.embed_norm);
+            enc.setBuffer(self.tokens_buf, 0, 0);
+            enc.setRef(self.w.embed.codes, 1);
+            enc.setRef(self.w.layers[0].ergo.attention_norm, 2);
+            enc.setBuffer(self.ergo_res_buf, 0, 3);
+            enc.setBuffer(self.normed_buf, 0, 4);
+            enc.setValue(ErgoEmbedParams{
+                .rows = rows,
+                .hidden = H,
+                .embed_dtype = @intFromEnum(self.w.embed.sb_dtype),
+                .eps = c.rms_eps,
+            }, 5);
+            enc.dispatchGroups(.{ .width = 1, .height = rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+            enc.barrier();
+        } else {
+            // Follower stage entry: RMSNorm on incoming FP32 residual matching previous layer's fused 1024-thread reduction.
+            const first_w8 = (self.w.layers[l_start].ergo.wqkv == .w8);
+            if (first_w8) {
+                enc.setPipeline(ep.rms_norm_f32_bf16_w8);
+                w8_x_prequant_valid = true;
+            } else {
+                enc.setPipeline(ep.rms_norm_f32_bf16);
+            }
+            enc.setBuffer(self.ergo_res_buf, 0, 0);
+            enc.setRef(self.w.layers[l_start].ergo.attention_norm, 1);
+            enc.setBuffer(self.normed_buf, 0, 2);
+            enc.setValue(ErgoStageNormParams{
+                .rows = rows,
+                .hidden = H,
+                .eps = c.rms_eps,
+            }, 3);
+            if (first_w8) {
+                enc.setBuffer(self.w8_x_i8_buf, 0, 4);
+                enc.setBuffer(self.w8_x_sc_buf, 0, 5);
+            }
+            enc.dispatchGroups(.{ .width = 1, .height = rows, .depth = 1 }, .{ .width = 1024, .height = 1, .depth = 1 });
+            enc.barrier();
+        }
 
-        // 2. 64 Ergo Transformer Layers (48 local sliding-window RoPE + 16 global NoPE; L00 dense, L01..L63 MoE)
+        // 2. Ergo Transformer Layers [l_start..l_end)
         var local_idx: usize = 0;
         var global_idx: usize = 0;
         var tap_cursor: usize = 0;
         var did_sme2_coexec = false;
-        var w8_x_prequant_valid = false;
         const sme2_ncol: u32 = blk: {
             if (std.c.getenv("ERGO_SME2_NCOL")) |v| {
                 break :blk std.fmt.parseInt(u32, std.mem.span(v), 10) catch sme2_prefill_cols;
@@ -5444,7 +5525,7 @@ pub const Model = struct {
             break :blk 0;
         };
 
-        for (0..c.num_layers) |li| {
+        for (l_start..l_end) |li| {
             const el = self.w.layers[li].ergo;
             var layer_used_sme2 = false;
 
@@ -5630,9 +5711,10 @@ pub const Model = struct {
                 .scale = if (el.is_local) local_scale else global_scale,
                 .is_tree = if (is_tree) 1 else 0,
                 .base_pos = eff_pos,
+                .head_dim = hd,
             };
             if (is_multi_batch) {
-                if (el.is_local) {
+                if (el.is_local or hd != 128) {
                     enc.setPipeline(ep.flash_attn_batched);
                     enc.setBuffer(self.attn_q_buf, 0, 0);
                     enc.setRef(k_ref, 1);
@@ -5883,7 +5965,7 @@ pub const Model = struct {
                     enc.setBuffer(self.positions_buf, 0, 11);
                     enc.dispatchGroups(.{ .width = c.num_kv_heads, .height = 1, .depth = (rows + 3) / 4 }, .{ .width = 256, .height = 1, .depth = 1 });
                 }
-            } else if (!is_tree and rows >= 33 and ep.flash_attn_m5 != null) {
+            } else if (!is_tree and rows >= 33 and ep.flash_attn_m5 != null and hd == 128) {
                 enc.setPipeline(ep.flash_attn_m5.?);
                 enc.setBuffer(self.attn_q_buf, 0, 0);
                 enc.setRef(k_ref, 1);
@@ -5960,10 +6042,11 @@ pub const Model = struct {
             }
             enc.barrier();
 
-            // 2c. Feed-Forward (L00 Dense ReLU^2 or L01..L63 TFQ5 2-proj MoE + BF16 Shared Expert)
-            const has_next_ffn: bool = (li + 1 < c.num_layers) or want_logits;
-            const next_w_ffn = if (li + 1 < c.num_layers) self.w.layers[li + 1].ergo.attention_norm else self.w.final_norm;
-            const next_wqkv_w8: bool = (li + 1 < c.num_layers) and (self.w.layers[li + 1].ergo.wqkv == .w8);
+            // 2c. Feed-Forward (L00 Dense ReLU^2 or L01..L63 TFQ5/TFQ6 2-proj MoE + BF16/W8 Shared Expert)
+            const is_last_local = (li + 1 == l_end);
+            const has_next_ffn: bool = if (!is_last_local) true else (self.stage_hop == null and want_logits and self.has_head);
+            const next_w_ffn = if (!is_last_local) self.w.layers[li + 1].ergo.attention_norm else if (has_next_ffn) self.w.final_norm else el.post_ffn_norm;
+            const next_wqkv_w8: bool = (!is_last_local) and (self.w.layers[li + 1].ergo.wqkv == .w8);
             var did_fused_moe_boundary = false;
             if (!el.is_moe) {
                 switch (el.dense_up) {
@@ -8361,7 +8444,7 @@ pub const Model = struct {
                 }
             }
 
-            if (!layer_used_sme2 and (li + 1) % commit_every == 0 and li + 1 < c.num_layers) {
+            if (!layer_used_sme2 and (li + 1) % commit_every == 0 and li + 1 < l_end) {
                 enc.updateFence(self.fence);
                 enc.end();
                 cb.commit();
@@ -8371,8 +8454,82 @@ pub const Model = struct {
             }
         }
 
+        if (self.stage_hop) |hop| {
+            enc.end();
+            cb.commit();
+            const encode_ms = nowMs() - t_start;
+            try self.ctx.waitIdle();
+            if (did_sme2_coexec) tf_sme2_worker_drain();
+            const t_part_a_end = nowMs();
+
+            const t_give0 = nowMs();
+            try hop.give(hop.ctx, rows, self.ergo_res_buf.ptr[0..res_byte_len]);
+            const t_give1 = nowMs();
+
+            if (l_start != 0) {
+                self.last_timing = .{ .wall_ms = t_give1 - t_start, .encode_ms = encode_ms };
+                return;
+            }
+
+            try hop.take(hop.ctx, rows, self.ergo_res_buf.ptr[0..res_byte_len]);
+            const t_take1 = nowMs();
+
+            const t_part_c0 = nowMs();
+            if (want_logits and self.has_head) {
+                cb = self.ctx.beginCommandBuffer();
+                enc = cb.beginCompute();
+
+                enc.setPipeline(ep.rms_norm_f32_bf16);
+                enc.setBuffer(self.ergo_res_buf, 0, 0);
+                enc.setRef(self.w.final_norm, 1);
+                enc.setBuffer(self.normed_buf, 0, 2);
+                enc.setValue(ErgoStageNormParams{
+                    .rows = rows,
+                    .hidden = H,
+                    .eps = c.rms_eps,
+                }, 3);
+                enc.dispatchGroups(.{ .width = 1, .height = rows, .depth = 1 }, .{ .width = 1024, .height = 1, .depth = 1 });
+                enc.barrier();
+
+                const logit_rows: u32 = if (all_row_logits) rows else 1;
+                const h_in_off: usize = if (all_row_logits) 0 else @as(usize, rows - 1) * c.hidden_size * 2;
+                self.dispatchQk(&enc, self.normed_buf.view(h_in_off), self.w.lm_head, self.sums_buf.view(0), self.logits_buf.view(0), logit_rows, 1);
+                enc.barrier();
+
+                const chunks: u32 = @intCast((c.vocab_size + 1023) / 1024);
+                const ap = ArgmaxParams{ .vocab = @intCast(c.vocab_size), .chunks = chunks, .rows = logit_rows };
+                enc.setPipeline(self.p.argmax_stage1);
+                enc.setBuffer(self.logits_buf, 0, 0);
+                enc.setBuffer(self.argmax_val_buf, 0, 1);
+                enc.setBuffer(self.argmax_idx_buf, 0, 2);
+                enc.setValue(ap, 3);
+                enc.dispatchGroups(.{ .width = chunks, .height = logit_rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+                enc.barrier();
+
+                enc.setPipeline(self.p.argmax_stage2);
+                enc.setBuffer(self.argmax_val_buf, 0, 0);
+                enc.setBuffer(self.argmax_idx_buf, 0, 1);
+                enc.setBuffer(self.out_tok_buf, 0, 2);
+                enc.setBuffer(self.out_val_buf, 0, 3);
+                enc.setValue(ap, 4);
+                enc.dispatchGroups(.{ .width = 1, .height = logit_rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+
+                enc.end();
+                cb.commit();
+                try self.ctx.waitIdle();
+            }
+            const t_part_c1 = nowMs();
+            self.last_stage_timing = .{
+                .stage0_mac_ms = (t_part_a_end - t_start) + (t_part_c1 - t_part_c0),
+                .remote_ms = t_take1 - t_give0,
+                .give_ms = t_give1 - t_give0,
+            };
+            self.last_timing = .{ .wall_ms = t_part_c1 - t_start, .encode_ms = encode_ms };
+            return;
+        }
+
         // 3. LM Head (`output.weight`) + Argmax
-        if (want_logits) {
+        if (want_logits and self.has_head) {
             const logit_rows: u32 = if (all_row_logits) rows else 1;
             const h_in_off: usize = if (all_row_logits) 0 else @as(usize, rows - 1) * c.hidden_size * 2;
             self.dispatchQk(&enc, self.normed_buf.view(h_in_off), self.w.lm_head, self.sums_buf.view(0), self.logits_buf.view(0), logit_rows, 1);

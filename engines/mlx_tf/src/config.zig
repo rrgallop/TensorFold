@@ -269,17 +269,31 @@ pub const ModelConfig = struct {
     }
 
     pub fn numErgoLocalLayers(self: ModelConfig) usize {
+        return self.numErgoLocalLayersInRange(0, self.num_layers);
+    }
+
+    pub fn numErgoGlobalLayers(self: ModelConfig) usize {
+        return self.numErgoGlobalLayersInRange(0, self.num_layers);
+    }
+
+    pub fn numErgoLocalLayersInRange(self: ModelConfig, start: usize, end: usize) usize {
         if (self.arch != .ergo) return 0;
+        const lo = @min(start, self.num_layers);
+        const hi = @min(end, self.num_layers);
+        if (lo >= hi) return 0;
         var n: usize = 0;
-        for (0..self.num_layers) |li| if (self.isErgoLocalLayer(li)) {
+        for (lo..hi) |li| if (self.isErgoLocalLayer(li)) {
             n += 1;
         };
         return n;
     }
 
-    pub fn numErgoGlobalLayers(self: ModelConfig) usize {
+    pub fn numErgoGlobalLayersInRange(self: ModelConfig, start: usize, end: usize) usize {
         if (self.arch != .ergo) return 0;
-        return self.num_layers - self.numErgoLocalLayers();
+        const lo = @min(start, self.num_layers);
+        const hi = @min(end, self.num_layers);
+        if (lo >= hi) return 0;
+        return (hi - lo) - self.numErgoLocalLayersInRange(lo, hi);
     }
 
     pub fn isEos(self: ModelConfig, tok: u32) bool {
