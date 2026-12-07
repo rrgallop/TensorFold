@@ -2,15 +2,15 @@
 //!
 //! Supports direct token-ID decoding (O(1) per token), exact special-token splitting,
 //! Qwen pre-tokenization + priority-rank BPE merging, and Qwen3.5/3.8 chat formatting.
-pub const std = @import("std");
-pub const st = @import("safetensors.zig");
+const std = @import("std");
+const st = @import("safetensors.zig");
 
 pub const SpecialToken = struct {
     content: []const u8,
     id: u32,
 };
 
-pub const ChatStyle = enum { qwen, llama3, mistral, gemma, gemma4, deepseek, glm, lfm2 };
+pub const ChatStyle = enum { qwen, llama3, mistral, gemma, gemma4, deepseek, glm, lfm2, ergo };
 
 pub const Tokenizer = struct {
     a: std.mem.Allocator,
@@ -46,20 +46,15 @@ pub const Tokenizer = struct {
         const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
         defer parsed.deinit();
 
-        if (parsed.value != .object) return error.InvalidTokenizer;
         const root = parsed.value.object;
-        const model = jsonObj(root.get("model")) orelse return error.InvalidTokenizer;
-        const vocab_obj = jsonObj(model.get("vocab")) orelse return error.InvalidTokenizer;
+        const model = root.get("model").?.object;
+        const vocab_obj = model.get("vocab").?.object;
 
         var max_id: usize = vocab_obj.count();
         if (root.get("added_tokens")) |at| {
-            if (at == .array) {
-                for (at.array.items) |item| {
-                    const iobj = jsonObj(item) orelse return error.InvalidTokenizer;
-                    const id = jsonUint(iobj.get("id"), usize) orelse return error.InvalidTokenizer;
-                    const next = std.math.add(usize, id, 1) catch return error.InvalidTokenizer;
-                    if (next > max_id) max_id = next;
-                }
+            for (at.array.items) |item| {
+                const id: usize = @intCast(item.object.get("id").?.integer);
+                if (id + 1 > max_id) max_id = id + 1;
             }
         }
 
@@ -67,7 +62,7 @@ pub const Tokenizer = struct {
             .a = a,
             .vocab_size = max_id,
             .max_digit_run = if (std.mem.indexOf(u8, raw, "\\p{N}{1,3}") != null) 3 else 1,
-            .is_metaspace = (std.mem.indexOf(u8, raw, "\"Metaspace\"") != null or std.mem.indexOf(u8, raw, "\xE2\x96\x81") != null and std.mem.indexOf(u8, raw, "\"ByteLevel\"") == null),
+            .is_metaspace = (std.mem.indexOf(u8, raw, "\"Metaspace\"") != null or (std.mem.indexOf(u8, raw, "\xE2\x96\x81") != null or std.mem.indexOf(u8, raw, "\\u2581") != null) and std.mem.indexOf(u8, raw, "\"ByteLevel\"") == null),
             .id_to_bytes = try a.alloc([]u8, max_id),
         };
         for (tok.id_to_bytes) |*slot| slot.* = &.{};
@@ -81,7 +76,7 @@ pub const Tokenizer = struct {
         var vit = vocab_obj.iterator();
         while (vit.next()) |entry| {
             const piece = entry.key_ptr.*;
-            const id: u32 = jsonUint(entry.value_ptr.*, u32) orelse return error.InvalidTokenizer;
+            const id: u32 = @intCast(entry.value_ptr.integer);
             const piece_copy = try a.dupe(u8, piece);
             try tok.piece_to_id.put(a, piece_copy, id);
             if (id < max_id) {
@@ -115,62 +110,69 @@ pub const Tokenizer = struct {
 
         // 2. Load added/special tokens & detect chat style
         if (root.get("added_tokens")) |at| {
-            if (at == .array) {
-                for (at.array.items) |item| {
-                    const iobj = jsonObj(item) orelse return error.InvalidTokenizer;
-                    const id: u32 = jsonUint(iobj.get("id"), u32) orelse return error.InvalidTokenizer;
-                    const content = try a.dupe(u8, jsonStr(iobj.get("content")) orelse return error.InvalidTokenizer);
-                    try tok.specials.append(a, .{ .content = content, .id = id });
-                    if (std.mem.eql(u8, content, "<|start_header_id|>")) tok.chat_style = .llama3;
-                    if (std.mem.eql(u8, content, "<start_of_turn>")) tok.chat_style = .gemma;
-                    if (std.mem.eql(u8, content, "<|turn>")) tok.chat_style = .gemma4;
-                    if (std.mem.eql(u8, content, "[INST]")) tok.chat_style = .mistral;
-                    if (std.mem.eql(u8, content, "<\xEF\xBD\x9CUser\xEF\xBD\x9C>")) tok.chat_style = .deepseek;
-                    if (std.mem.eql(u8, content, "<|user|>")) tok.chat_style = .glm;
-                    if (std.mem.eql(u8, content, "<|startoftext|>") and tok.chat_style == .qwen) tok.chat_style = .lfm2;
-                    if (std.mem.eql(u8, content, "<think>")) tok.has_think_token = true;
-                    if (std.mem.eql(u8, content, "<|begin_of_text|>") or std.mem.eql(u8, content, "<s>") or std.mem.eql(u8, content, "<bos>") or std.mem.eql(u8, content, "<|startoftext|>") or std.mem.eql(u8, content, "<\xEF\xBD\x9Cbegin\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>")) {
-                        tok.bos_id = id;
-                    }
-                    if (id < max_id) {
-                        if (tok.id_to_bytes[id].len > 0) a.free(tok.id_to_bytes[id]);
-                        tok.id_to_bytes[id] = try a.dupe(u8, content);
-                    }
+            for (at.array.items) |item| {
+                const obj = item.object;
+                const id: u32 = @intCast(obj.get("id").?.integer);
+                const content = try a.dupe(u8, obj.get("content").?.string);
+                const is_special = if (obj.get("special")) |sv| (sv == .bool and sv.bool) else true;
+                try tok.specials.append(a, .{ .content = content, .id = id });
+                if (std.mem.eql(u8, content, "<|start_header_id|>")) tok.chat_style = .llama3;
+                if (std.mem.eql(u8, content, "<start_of_turn>")) tok.chat_style = .gemma;
+                if (std.mem.eql(u8, content, "<|turn>")) tok.chat_style = .gemma4;
+                if (std.mem.eql(u8, content, "[INST]")) tok.chat_style = .mistral;
+                if (std.mem.eql(u8, content, "<\xEF\xBD\x9CUser\xEF\xBD\x9C>")) tok.chat_style = .deepseek;
+                if (std.mem.eql(u8, content, "<|user|>")) tok.chat_style = .glm;
+                if (std.mem.eql(u8, content, "<|startoftext|>") and tok.chat_style == .qwen) tok.chat_style = .lfm2;
+                if (std.mem.eql(u8, content, "<ctrl100>")) {
+                    tok.chat_style = .ergo;
+                    tok.has_think_token = true;
+                    tok.add_prefix_space = false;
                 }
-                // Sort longest special token first for greedy matching
-                std.mem.sort(SpecialToken, tok.specials.items, {}, struct {
-                    fn lessThan(_: void, lhs: SpecialToken, rhs: SpecialToken) bool {
-                        return lhs.content.len > rhs.content.len;
-                    }
-                }.lessThan);
+                if (std.mem.eql(u8, content, "<think>")) tok.has_think_token = true;
+                if (std.mem.eql(u8, content, "<|begin_of_text|>") or std.mem.eql(u8, content, "<s>") or std.mem.eql(u8, content, "<bos>") or std.mem.eql(u8, content, "<|startoftext|>") or std.mem.eql(u8, content, "<\xEF\xBD\x9Cbegin\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>")) {
+                    tok.bos_id = id;
+                }
+                if (id < max_id) {
+                    if (tok.id_to_bytes[id].len > 0) a.free(tok.id_to_bytes[id]);
+                    tok.id_to_bytes[id] = if (tok.is_metaspace and !is_special)
+                        try tok.decodeMetaspace(content)
+                    else
+                        try a.dupe(u8, content);
+                }
+            }
+            // Sort longest special token first for greedy matching
+            std.mem.sort(SpecialToken, tok.specials.items, {}, struct {
+                fn lessThan(_: void, lhs: SpecialToken, rhs: SpecialToken) bool {
+                    return lhs.content.len > rhs.content.len;
+                }
+            }.lessThan);
+            if (tok.chat_style == .ergo) {
+                tok.bos_id = null; // Ergo tokenizer_config.json: add_bos_token = false
             }
         }
 
         // 3. Load merges
-        if (jsonArr(model.get("merges"))) |merges_arr| {
-            try tok.merges.ensureTotalCapacity(a, @intCast(merges_arr.len));
-            for (merges_arr, 0..) |item, rank| {
-                var left_s: []const u8 = undefined;
-                var right_s: []const u8 = undefined;
-                switch (item) {
-                    .array => |pair| {
-                        if (pair.items.len < 2) continue;
-                        if (pair.items[0] != .string or pair.items[1] != .string) continue;
-                        left_s = pair.items[0].string;
-                        right_s = pair.items[1].string;
-                    },
-                    .string => |line| {
-                        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
-                        left_s = line[0..sp];
-                        right_s = line[sp + 1 ..];
-                    },
-                    else => continue,
-                }
-                const lid = tok.piece_to_id.get(left_s) orelse continue;
-                const rid = tok.piece_to_id.get(right_s) orelse continue;
-                const key: u64 = (@as(u64, lid) << 32) | @as(u64, rid);
-                try tok.merges.put(a, key, @intCast(rank));
+        const merges_arr = model.get("merges").?.array.items;
+        try tok.merges.ensureTotalCapacity(a, @intCast(merges_arr.len));
+        for (merges_arr, 0..) |item, rank| {
+            var left_s: []const u8 = undefined;
+            var right_s: []const u8 = undefined;
+            switch (item) {
+                .array => |pair| {
+                    left_s = pair.items[0].string;
+                    right_s = pair.items[1].string;
+                },
+                .string => |line| {
+                    const sp = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
+                    left_s = line[0..sp];
+                    right_s = line[sp + 1 ..];
+                },
+                else => continue,
             }
+            const lid = tok.piece_to_id.get(left_s) orelse continue;
+            const rid = tok.piece_to_id.get(right_s) orelse continue;
+            const key: u64 = (@as(u64, lid) << 32) | @as(u64, rid);
+            try tok.merges.put(a, key, @intCast(rank));
         }
 
         return tok;
@@ -187,7 +189,7 @@ pub const Tokenizer = struct {
         self.a.free(self.id_to_bytes);
     }
 
-    pub fn initByteTables(self: *Tokenizer) void {
+    fn initByteTables(self: *Tokenizer) void {
         var direct: [256]bool = @splat(false);
         for (33..127) |b| direct[b] = true;
         for (161..173) |b| direct[b] = true;
@@ -210,7 +212,7 @@ pub const Tokenizer = struct {
         }
     }
 
-    pub fn decodeByteLevel(self: *const Tokenizer, piece: []const u8) ![]u8 {
+    fn decodeByteLevel(self: *const Tokenizer, piece: []const u8) ![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.a);
         var i: usize = 0;
@@ -236,7 +238,7 @@ pub const Tokenizer = struct {
         return out.toOwnedSlice(self.a);
     }
 
-    pub fn decodeMetaspace(self: *const Tokenizer, piece: []const u8) ![]u8 {
+    fn decodeMetaspace(self: *const Tokenizer, piece: []const u8) ![]u8 {
         if (piece.len == 6 and std.mem.startsWith(u8, piece, "<0x") and piece[5] == '>') {
             if (std.fmt.parseInt(u8, piece[3..5], 16)) |bv| {
                 const out = try self.a.alloc(u8, 1);
@@ -274,6 +276,7 @@ pub const Tokenizer = struct {
             .mistral => "[/INST]",
             .deepseek => "<\xEF\xBD\x9Cend\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>",
             .glm => "<|user|>",
+            .ergo => "<ctrl100>",
             .qwen, .lfm2 => "<|im_end|>",
         };
     }
@@ -299,10 +302,224 @@ pub const Tokenizer = struct {
 
     /// Render a multi-turn chat message list using this model's auto-detected native template
     /// (Qwen2.5/3/3.5/3.8, Llama 3, Mistral/Mixtral, Gemma 2/3, Gemma 4, DeepSeek, GLM-4/5, LFM2).
-    pub const formatChatStyleMessages = @import("tokenizer_chat.zig").Methods.formatChatStyleMessages;
+    pub fn formatChatStyleMessages(
+        self: *const Tokenizer,
+        a: std.mem.Allocator,
+        msgs: []const ChatMessage,
+        add_gen_prompt: bool,
+        enable_thinking: bool,
+    ) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+
+        switch (self.chat_style) {
+            .llama3 => {
+                try out.appendSlice(a, "<|begin_of_text|>");
+                for (msgs) |msg| {
+                    try out.appendSlice(a, "<|start_header_id|>");
+                    try out.appendSlice(a, msg.role);
+                    try out.appendSlice(a, "<|end_header_id|>\n\n");
+                    try out.appendSlice(a, msg.content);
+                    try out.appendSlice(a, "<|eot_id|>");
+                }
+                if (add_gen_prompt) {
+                    try out.appendSlice(a, "<|start_header_id|>assistant<|end_header_id|>\n\n");
+                }
+            },
+            .mistral => {
+                try out.appendSlice(a, "<s>");
+                var sys_prefix: []const u8 = "";
+                var sys_used = false;
+                for (msgs) |msg| {
+                    if (std.mem.eql(u8, msg.role, "system")) {
+                        sys_prefix = msg.content;
+                    } else if (std.mem.eql(u8, msg.role, "user")) {
+                        try out.appendSlice(a, "[INST] ");
+                        if (sys_prefix.len > 0 and !sys_used) {
+                            try out.appendSlice(a, sys_prefix);
+                            try out.appendSlice(a, "\n\n");
+                            sys_used = true;
+                        }
+                        try out.appendSlice(a, msg.content);
+                        try out.appendSlice(a, " [/INST]");
+                    } else {
+                        try out.appendSlice(a, " ");
+                        try out.appendSlice(a, msg.content);
+                        try out.appendSlice(a, "</s>");
+                    }
+                }
+            },
+            .gemma => {
+                try out.appendSlice(a, "<bos>");
+                var sys_prefix: []const u8 = "";
+                var sys_used = false;
+                for (msgs) |msg| {
+                    if (std.mem.eql(u8, msg.role, "system")) {
+                        sys_prefix = msg.content;
+                        continue;
+                    }
+                    const role_s = if (std.mem.eql(u8, msg.role, "assistant")) "model" else msg.role;
+                    try out.appendSlice(a, "<start_of_turn>");
+                    try out.appendSlice(a, role_s);
+                    try out.append(a, '\n');
+                    if (sys_prefix.len > 0 and !sys_used and std.mem.eql(u8, role_s, "user")) {
+                        try out.appendSlice(a, sys_prefix);
+                        try out.appendSlice(a, "\n\n");
+                        sys_used = true;
+                    }
+                    try out.appendSlice(a, msg.content);
+                    try out.appendSlice(a, "<end_of_turn>\n");
+                }
+                if (add_gen_prompt) try out.appendSlice(a, "<start_of_turn>model\n");
+            },
+            .gemma4 => {
+                try out.appendSlice(a, "<bos>");
+                for (msgs) |msg| {
+                    const role_s = if (std.mem.eql(u8, msg.role, "assistant")) "model" else msg.role;
+                    try out.appendSlice(a, "<|turn>");
+                    try out.appendSlice(a, role_s);
+                    try out.append(a, '\n');
+                    try out.appendSlice(a, msg.content);
+                    try out.appendSlice(a, "<turn|>\n");
+                }
+                if (add_gen_prompt) try out.appendSlice(a, "<|turn>model\n");
+            },
+            .deepseek => {
+                try out.appendSlice(a, "<\xEF\xBD\x9Cbegin\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>");
+                for (msgs) |msg| {
+                    if (std.mem.eql(u8, msg.role, "system")) {
+                        try out.appendSlice(a, msg.content);
+                        try out.appendSlice(a, "\n\n");
+                    } else if (std.mem.eql(u8, msg.role, "user")) {
+                        try out.appendSlice(a, "<\xEF\xBD\x9CUser\xEF\xBD\x9C>");
+                        try out.appendSlice(a, msg.content);
+                    } else {
+                        try out.appendSlice(a, "<\xEF\xBD\x9CAssistant\xEF\xBD\x9C>");
+                        try out.appendSlice(a, msg.content);
+                        try out.appendSlice(a, "<\xEF\xBD\x9Cend\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>");
+                    }
+                }
+                if (add_gen_prompt) {
+                    try out.appendSlice(a, "<\xEF\xBD\x9CAssistant\xEF\xBD\x9C>");
+                    if (self.has_think_token) {
+                        if (enable_thinking) {
+                            try out.appendSlice(a, "<think>\n");
+                        } else {
+                            try out.appendSlice(a, "<think>\n\n</think>\n\n");
+                        }
+                    }
+                }
+            },
+            .glm => {
+                try out.appendSlice(a, "[gMASK]<sop>");
+                for (msgs) |msg| {
+                    if (std.mem.eql(u8, msg.role, "system")) {
+                        try out.appendSlice(a, "<|system|>\n");
+                    } else if (std.mem.eql(u8, msg.role, "assistant")) {
+                        try out.appendSlice(a, "<|assistant|>\n");
+                    } else {
+                        try out.appendSlice(a, "<|user|>\n");
+                    }
+                    try out.appendSlice(a, msg.content);
+                }
+                if (add_gen_prompt) try out.appendSlice(a, "<|assistant|>\n");
+            },
+            .lfm2 => {
+                try out.appendSlice(a, "<|startoftext|>");
+                for (msgs) |msg| {
+                    try out.appendSlice(a, "<|im_start|>");
+                    try out.appendSlice(a, msg.role);
+                    try out.append(a, '\n');
+                    try out.appendSlice(a, msg.content);
+                    try out.appendSlice(a, "<|im_end|>\n");
+                }
+                if (add_gen_prompt) try out.appendSlice(a, "<|im_start|>assistant\n");
+            },
+            .ergo => {
+                // Exact Amazon-FMR/Ergo chat_template.jinja:
+                // Each turn is `Label<ctrl0>...<ctrl100>` joined by `\n`.
+                var has_sys = false;
+                for (msgs) |msg| {
+                    if (std.mem.eql(u8, msg.role, "system") or std.mem.eql(u8, msg.role, "developer")) {
+                        has_sys = true;
+                        break;
+                    }
+                }
+                var started = false;
+                if (!has_sys) {
+                    try out.appendSlice(a, "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>");
+                    started = true;
+                }
+                for (msgs) |msg| {
+                    if (started) try out.append(a, '\n');
+                    started = true;
+                    const label: []const u8 = if (std.mem.eql(u8, msg.role, "system") or std.mem.eql(u8, msg.role, "developer"))
+                        "System"
+                    else if (std.mem.eql(u8, msg.role, "assistant"))
+                        "Assistant"
+                    else if (std.mem.eql(u8, msg.role, "tool") or std.mem.eql(u8, msg.role, "function"))
+                        "CodeExecutor"
+                    else
+                        "User";
+                    try out.appendSlice(a, label);
+                    try out.appendSlice(a, "<ctrl0>");
+                    if (std.mem.eql(u8, msg.role, "assistant")) {
+                        try out.appendSlice(a, "<ctrl1><ctrl2>");
+                    }
+                    try out.appendSlice(a, msg.content);
+                    try out.appendSlice(a, "<ctrl100>");
+                }
+                if (add_gen_prompt) {
+                    try out.appendSlice(a, "\nAssistant<ctrl0><ctrl1>");
+                    if (!enable_thinking) {
+                        try out.appendSlice(a, "<ctrl2>");
+                    }
+                }
+            },
+            .qwen => {
+                for (msgs) |msg| {
+                    try out.appendSlice(a, "<|im_start|>");
+                    try out.appendSlice(a, msg.role);
+                    try out.append(a, '\n');
+                    try out.appendSlice(a, msg.content);
+                    try out.appendSlice(a, "<|im_end|>\n");
+                }
+                if (add_gen_prompt) {
+                    if (self.has_think_token) {
+                        if (enable_thinking) {
+                            try out.appendSlice(a, "<|im_start|>assistant\n<think>\n");
+                        } else {
+                            try out.appendSlice(a, "<|im_start|>assistant\n<think>\n\n</think>\n\n");
+                        }
+                    } else {
+                        try out.appendSlice(a, "<|im_start|>assistant\n");
+                    }
+                }
+            },
+        }
+        return out.toOwnedSlice(a);
+    }
 
     /// Render a multi-turn Qwen3.5/3.8 chat message list (optionally appending the assistant generation prompt).
-    pub const formatChatMessages = @import("tokenizer_chat.zig").Methods.formatChatMessages;
+    pub fn formatChatMessages(a: std.mem.Allocator, msgs: []const ChatMessage, add_gen_prompt: bool, enable_thinking: bool) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        for (msgs) |msg| {
+            try out.appendSlice(a, "<|im_start|>");
+            try out.appendSlice(a, msg.role);
+            try out.append(a, '\n');
+            try out.appendSlice(a, msg.content);
+            try out.appendSlice(a, "<|im_end|>\n");
+        }
+        if (add_gen_prompt) {
+            if (enable_thinking) {
+                try out.appendSlice(a, "<|im_start|>assistant\n<think>\n");
+            } else {
+                try out.appendSlice(a, "<|im_start|>assistant\n<think>\n\n</think>\n\n");
+            }
+        }
+        return out.toOwnedSlice(a);
+    }
 
     /// Encode UTF-8 text (including special tokens) into token IDs.
     pub fn encode(self: *const Tokenizer, a: std.mem.Allocator, text: []const u8) ![]u32 {
@@ -338,7 +555,7 @@ pub const Tokenizer = struct {
         return ids.toOwnedSlice(a);
     }
 
-    pub fn encodePlain(self: *const Tokenizer, a: std.mem.Allocator, text: []const u8, out: *std.ArrayList(u32)) !void {
+    fn encodePlain(self: *const Tokenizer, a: std.mem.Allocator, text: []const u8, out: *std.ArrayList(u32)) !void {
         if (self.is_metaspace) {
             try self.encodeMetaspaceBpe(a, text, out);
             return;
@@ -351,11 +568,12 @@ pub const Tokenizer = struct {
         }
     }
 
-    pub fn encodeMetaspaceBpe(self: *const Tokenizer, a: std.mem.Allocator, text: []const u8, out: *std.ArrayList(u32)) !void {
+    fn encodeMetaspaceBpe(self: *const Tokenizer, a: std.mem.Allocator, text: []const u8, out: *std.ArrayList(u32)) !void {
         if (text.len == 0) return;
         const meta = "\xE2\x96\x81";
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(a);
+        try buf.ensureTotalCapacity(a, text.len + text.len / 4 + 4);
         if (self.add_prefix_space and text[0] != ' ') try buf.appendSlice(a, meta);
         for (text) |c| {
             if (c == ' ') {
@@ -364,46 +582,162 @@ pub const Tokenizer = struct {
                 try buf.append(a, c);
             }
         }
-        const Sym = struct { id: u32, start: usize, len: usize };
+
+        const Sym = struct {
+            id: u32,
+            start: usize,
+            len: usize,
+            prev: i32,
+            next: i32,
+            alive: bool = true,
+        };
+        const MergeItem = struct {
+            rank: u32,
+            left: u32,
+            right: u32,
+            left_id: u32,
+            right_id: u32,
+
+            inline fn lessThan(lhs: @This(), rhs: @This()) bool {
+                if (lhs.rank != rhs.rank) return lhs.rank < rhs.rank;
+                return lhs.left < rhs.left;
+            }
+        };
+        const Heap = struct {
+            fn push(list: *std.ArrayList(MergeItem), alloc: std.mem.Allocator, item: MergeItem) !void {
+                try list.append(alloc, item);
+                var idx = list.items.len - 1;
+                while (idx > 0) {
+                    const parent = (idx - 1) >> 1;
+                    if (!MergeItem.lessThan(list.items[idx], list.items[parent])) break;
+                    std.mem.swap(MergeItem, &list.items[idx], &list.items[parent]);
+                    idx = parent;
+                }
+            }
+
+            fn pop(list: *std.ArrayList(MergeItem)) MergeItem {
+                const top = list.items[0];
+                const last = list.pop().?;
+                if (list.items.len > 0) {
+                    list.items[0] = last;
+                    var idx: usize = 0;
+                    const len = list.items.len;
+                    while (true) {
+                        const l = (idx << 1) + 1;
+                        const r = l + 1;
+                        var best = idx;
+                        if (l < len and MergeItem.lessThan(list.items[l], list.items[best])) best = l;
+                        if (r < len and MergeItem.lessThan(list.items[r], list.items[best])) best = r;
+                        if (best == idx) break;
+                        std.mem.swap(MergeItem, &list.items[idx], &list.items[best]);
+                        idx = best;
+                    }
+                }
+                return top;
+            }
+        };
+
         var syms: std.ArrayList(Sym) = .empty;
         defer syms.deinit(a);
+        try syms.ensureTotalCapacity(a, buf.items.len);
+
         var i: usize = 0;
         while (i < buf.items.len) {
             const clen = std.unicode.utf8ByteSequenceLength(buf.items[i]) catch 1;
             const slen = @min(clen, buf.items.len - i);
             const slice = buf.items[i .. i + slen];
             if (self.piece_to_id.get(slice)) |id| {
-                try syms.append(a, .{ .id = id, .start = i, .len = slen });
+                const idx_i32: i32 = @intCast(syms.items.len);
+                try syms.append(a, .{ .id = id, .start = i, .len = slen, .prev = idx_i32 - 1, .next = idx_i32 + 1 });
             } else {
                 for (0..slen) |bi| {
-                    try syms.append(a, .{ .id = self.byte_token_id[buf.items[i + bi]], .start = i + bi, .len = 1 });
+                    const idx_i32: i32 = @intCast(syms.items.len);
+                    try syms.append(a, .{ .id = self.byte_token_id[buf.items[i + bi]], .start = i + bi, .len = 1, .prev = idx_i32 - 1, .next = idx_i32 + 1 });
                 }
             }
             i += slen;
         }
-        while (syms.items.len >= 2) {
-            var best_rank: u32 = std.math.maxInt(u32);
-            var best_idx: usize = std.math.maxInt(usize);
+        if (syms.items.len == 0) return;
+        syms.items[syms.items.len - 1].next = -1;
+
+        if (syms.items.len >= 2) {
+            var heap: std.ArrayList(MergeItem) = .empty;
+            defer heap.deinit(a);
+            try heap.ensureTotalCapacity(a, syms.items.len);
+
             for (0..syms.items.len - 1) |k| {
-                const key = (@as(u64, syms.items[k].id) << 32) | @as(u64, syms.items[k + 1].id);
+                const lid = syms.items[k].id;
+                const rid = syms.items[k + 1].id;
+                const key = (@as(u64, lid) << 32) | @as(u64, rid);
                 if (self.merges.get(key)) |rank| {
-                    if (rank < best_rank) {
-                        best_rank = rank;
-                        best_idx = k;
+                    try Heap.push(&heap, a, .{
+                        .rank = rank,
+                        .left = @intCast(k),
+                        .right = @intCast(k + 1),
+                        .left_id = lid,
+                        .right_id = rid,
+                    });
+                }
+            }
+
+            while (heap.items.len > 0) {
+                const item = Heap.pop(&heap);
+                const li: usize = item.left;
+                const ri: usize = item.right;
+                if (!syms.items[li].alive or !syms.items[ri].alive) continue;
+                if (syms.items[li].next != @as(i32, @intCast(ri))) continue;
+                if (syms.items[li].id != item.left_id or syms.items[ri].id != item.right_id) continue;
+
+                const merged_start = syms.items[li].start;
+                const merged_len = syms.items[li].len + syms.items[ri].len;
+                const merged_id = self.piece_to_id.get(buf.items[merged_start .. merged_start + merged_len]) orelse continue;
+
+                syms.items[li].id = merged_id;
+                syms.items[li].len = merged_len;
+                syms.items[ri].alive = false;
+                const nxt = syms.items[ri].next;
+                syms.items[li].next = nxt;
+                if (nxt >= 0) syms.items[@intCast(nxt)].prev = @intCast(li);
+
+                const prv = syms.items[li].prev;
+                if (prv >= 0) {
+                    const pi: usize = @intCast(prv);
+                    const key = (@as(u64, syms.items[pi].id) << 32) | @as(u64, merged_id);
+                    if (self.merges.get(key)) |rank| {
+                        try Heap.push(&heap, a, .{
+                            .rank = rank,
+                            .left = @intCast(pi),
+                            .right = @intCast(li),
+                            .left_id = syms.items[pi].id,
+                            .right_id = merged_id,
+                        });
+                    }
+                }
+                if (nxt >= 0) {
+                    const ni: usize = @intCast(nxt);
+                    const key = (@as(u64, merged_id) << 32) | @as(u64, syms.items[ni].id);
+                    if (self.merges.get(key)) |rank| {
+                        try Heap.push(&heap, a, .{
+                            .rank = rank,
+                            .left = @intCast(li),
+                            .right = @intCast(ni),
+                            .left_id = merged_id,
+                            .right_id = syms.items[ni].id,
+                        });
                     }
                 }
             }
-            if (best_idx == std.math.maxInt(usize)) break;
-            const merged_start = syms.items[best_idx].start;
-            const merged_len = syms.items[best_idx].len + syms.items[best_idx + 1].len;
-            const merged_id = self.piece_to_id.get(buf.items[merged_start .. merged_start + merged_len]) orelse break;
-            syms.items[best_idx] = .{ .id = merged_id, .start = merged_start, .len = merged_len };
-            _ = syms.orderedRemove(best_idx + 1);
         }
-        for (syms.items) |s| try out.append(a, s.id);
+
+        var cur: i32 = 0;
+        while (cur >= 0) {
+            const idx: usize = @intCast(cur);
+            try out.append(a, syms.items[idx].id);
+            cur = syms.items[idx].next;
+        }
     }
 
-    pub fn encodeChunkBpe(self: *const Tokenizer, a: std.mem.Allocator, chunk: []const u8, out: *std.ArrayList(u32)) !void {
+    fn encodeChunkBpe(self: *const Tokenizer, a: std.mem.Allocator, chunk: []const u8, out: *std.ArrayList(u32)) !void {
         if (chunk.len == 0) return;
 
         // Fast path: check if entire ByteLevel chunk is already in vocab
@@ -459,28 +793,28 @@ pub const Tokenizer = struct {
     }
 };
 
-pub fn isAsciiLetter(c: u8) bool {
+fn isAsciiLetter(c: u8) bool {
     return (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z');
 }
 
-pub fn isLetterByte(c: u8) bool {
+fn isLetterByte(c: u8) bool {
     return isAsciiLetter(c) or c >= 0x80; // treat UTF-8 multibyte letters as word chars
 }
 
-pub fn isDigit(c: u8) bool {
+fn isDigit(c: u8) bool {
     return c >= '0' and c <= '9';
 }
 
-pub fn isWs(c: u8) bool {
+fn isWs(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == 0x0B or c == 0x0C;
 }
 
-pub fn isNewline(c: u8) bool {
+fn isNewline(c: u8) bool {
     return c == '\r' or c == '\n';
 }
 
 /// Pre-tokenizer splitter supporting both Qwen (`\p{N}`, max_digit_run=1) and Llama 3 (`\p{N}{1,3}`, max_digit_run=3).
-pub fn nextPreToken(s: []const u8, start: usize, max_digit_run: u8) usize {
+fn nextPreToken(s: []const u8, start: usize, max_digit_run: u8) usize {
     const rem = s[start..];
     if (rem.len == 0) return start;
 
@@ -532,31 +866,4 @@ pub fn nextPreToken(s: []const u8, start: usize, max_digit_run: u8) usize {
     if (last_nl > 0) return start + last_nl;
     if (ws_end > 1 and ws_end < rem.len) return start + ws_end - 1; // \s+(?!\S) keeps last space for next word
     return start + @max(ws_end, 1);
-}
-
-pub fn jsonObj(v: ?std.json.Value) ?std.json.ObjectMap {
-    const x = v orelse return null;
-    return if (x == .object) x.object else null;
-}
-
-pub fn jsonStr(v: ?std.json.Value) ?[]const u8 {
-    const x = v orelse return null;
-    return if (x == .string) x.string else null;
-}
-
-pub fn jsonArr(v: ?std.json.Value) ?[]const std.json.Value {
-    const x = v orelse return null;
-    return if (x == .array) x.array.items else null;
-}
-
-pub fn jsonUint(v: ?std.json.Value, comptime T: type) ?T {
-    const x = v orelse return null;
-    return switch (x) {
-        .integer => |i| std.math.cast(T, i),
-        else => null,
-    };
-}
-
-test {
-    _ = @import("tokenizer_test.zig");
 }
