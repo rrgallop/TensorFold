@@ -45,6 +45,19 @@ pub const Group = struct {
         return .{ .lib = lib, .comm = comm, .rank = rank, .world = world };
     }
 
+    /// Opens an NCCL communicator for `rank` of `world` using an externally distributed `UniqueId`.
+    pub fn openWithId(d: *const driver.Driver, lib_in: nccl.Library, rank: usize, world: usize, id: nccl.UniqueId) !Group {
+        var lib = lib_in;
+        errdefer lib.close();
+        try lib.requireSupportedVersion();
+        var diag = p2p_report.begin(rank, world);
+        defer diag.end();
+        var comm: nccl.Comm = null;
+        try lib.check(lib.api.ncclCommInitRank(&comm, @intCast(world), id, @intCast(rank)), "ncclCommInitRank");
+        p2p_report.afterInit(&diag, .{ .lib = &lib, .comm = comm, .d = d, .later = true });
+        return .{ .lib = lib, .comm = comm, .rank = rank, .world = world };
+    }
+
     pub fn close(g: *Group) void {
         p2p_report.ready(); // a transport line still owed is reported before the communicator goes
         g.closeWires();
@@ -92,6 +105,12 @@ pub const Group = struct {
         if (g.fast) |f| if (f.fits(bytes)) return f.gather(s.handle, mine, all, bytes);
         if (g.multi) |m| if (m.fits(m.ctx, bytes)) return m.gather(m.ctx, s.handle, mine, all, bytes);
         try g.call(g.lib.api.ncclAllGather(mine, all, bytes, .u8, g.comm, s.handle), "ncclAllGather");
+    }
+
+    /// Broadcasts `bytes` bytes from `root` to every rank in place at `ptr`, on `s`.
+    pub fn broadcastBytes(g: *const Group, s: Stream, ptr: u64, bytes: usize, root: usize) !void {
+        if (bytes == 0) return;
+        try g.call(g.lib.api.ncclBroadcast(ptr, ptr, bytes, .u8, @intCast(root), g.comm, s.handle), "ncclBroadcast");
     }
 
     /// A call's result: once the group is aborted, a failure ends as Aborted, not at lib.check's fatal stop.

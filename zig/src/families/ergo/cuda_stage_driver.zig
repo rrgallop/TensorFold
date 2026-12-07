@@ -21,6 +21,7 @@ pub const TpControl = extern struct {
         reset = 2,
         rollback = 3,
         stop = 4,
+        configure = 5,
     };
     tag: u32 = magic,
     op: u32 = 0,
@@ -29,7 +30,7 @@ pub const TpControl = extern struct {
     total_rows: u32 = 0,
     slot_idx: u32 = 0,
     accepted: u32 = 0,
-    pad: u32 = 0,
+    context: u32 = 0,
     part_slots: [max_streams]u32 = @splat(0),
     part_rows: [max_streams]u32 = @splat(0),
 };
@@ -78,6 +79,16 @@ pub const Stage1Engine = struct {
         try self.eng.stream.synchronize();
         try dev.download(0, std.mem.asBytes(ctrl));
         if (ctrl.tag != TpControl.magic) return error.BadTpControl;
+    }
+
+    pub fn configureWorkers(self: *Stage1Engine, parallel: u32, context: u32) !void {
+        if (self.eng.tp_world <= 1 or self.eng.tp_rank != 0) return;
+        const ctrl: TpControl = .{
+            .op = @intFromEnum(TpControl.Op.configure),
+            .n_parts = parallel,
+            .context = context,
+        };
+        try self.broadcastCtrl(&ctrl);
     }
 
     pub fn broadcastStop(self: *Stage1Engine) void {
@@ -230,17 +241,37 @@ pub const Binding = struct {
 pub const Driver = driver.Driver(Binding);
 
 /// Runs TP worker ranks (`rank > 0`) in lockstep with rank 0 until rank 0 broadcasts `.stop`.
-pub fn serveTpWorker(gpa: std.mem.Allocator, se: *Stage1Engine, parallel: u32, context: u32) !void {
-    const caches = try gpa.alloc(s1.Cache, parallel);
-    var made: usize = 0;
+pub fn serveTpWorker(gpa: std.mem.Allocator, se: *Stage1Engine, initial_parallel: u32, initial_context: u32) !void {
+    var caches: []s1.Cache = &.{};
+    var cur_parallel: u32 = 0;
     defer {
-        for (caches[0..made]) |*c| c.deinit(gpa);
-        gpa.free(caches);
+        for (caches) |*c| c.deinit(gpa);
+        if (caches.len > 0) gpa.free(caches);
     }
-    for (caches) |*c| {
-        c.* = try s1.Cache.init(gpa, se.eng, context);
-        made += 1;
-    }
+
+    const rebuildCaches = struct {
+        fn call(alloc: std.mem.Allocator, eng: *s1.Engine, cur: *[]s1.Cache, cur_p: *u32, par: u32, ctx: u32) !void {
+            if (par == 0 or par > max_streams) return error.BadTpControl;
+            for (cur.*) |*c| c.deinit(alloc);
+            if (cur.*.len > 0) alloc.free(cur.*);
+            cur.* = &.{};
+            cur_p.* = 0;
+            const next = try alloc.alloc(s1.Cache, par);
+            var made: usize = 0;
+            errdefer {
+                for (next[0..made]) |*c| c.deinit(alloc);
+                alloc.free(next);
+            }
+            for (next) |*c| {
+                c.* = try s1.Cache.init(alloc, eng, ctx);
+                made += 1;
+            }
+            cur.* = next;
+            cur_p.* = par;
+        }
+    }.call;
+
+    try rebuildCaches(gpa, se.eng, &caches, &cur_parallel, initial_parallel, initial_context);
 
     const g = &(se.eng.tp_group orelse return error.InvalidTpConfig);
     try se.eng.makeCurrent();
@@ -249,12 +280,15 @@ pub fn serveTpWorker(gpa: std.mem.Allocator, se: *Stage1Engine, parallel: u32, c
         try se.recvCtrl(&ctrl);
         switch (@as(TpControl.Op, @enumFromInt(ctrl.op))) {
             .stop => return,
+            .configure => {
+                try rebuildCaches(gpa, se.eng, &caches, &cur_parallel, ctrl.n_parts, ctrl.context);
+            },
             .reset => {
-                if (ctrl.slot_idx >= parallel) return error.BadTpControl;
+                if (ctrl.slot_idx >= cur_parallel) return error.BadTpControl;
                 caches[ctrl.slot_idx].reset();
             },
             .rollback => {
-                if (ctrl.slot_idx >= parallel) return error.BadTpControl;
+                if (ctrl.slot_idx >= cur_parallel) return error.BadTpControl;
                 caches[ctrl.slot_idx].rollback(ctrl.accepted);
             },
             .forward => {
@@ -262,7 +296,7 @@ pub fn serveTpWorker(gpa: std.mem.Allocator, se: *Stage1Engine, parallel: u32, c
                 var parts: [max_streams]s1.Part = undefined;
                 for (0..ctrl.n_parts) |i| {
                     const slot = ctrl.part_slots[i];
-                    if (slot >= parallel) return error.BadTpControl;
+                    if (slot >= cur_parallel) return error.BadTpControl;
                     parts[i] = .{ .cache = &caches[slot], .rows = ctrl.part_rows[i] };
                 }
                 const elems: usize = @as(usize, ctrl.total_rows) * se.eng.cfg.hidden_size;

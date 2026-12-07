@@ -426,7 +426,10 @@ pub const ModelWeights = struct {
             (tfq6_opt != null or c.quant_format == .tfq6 or tfq6_mod.Store.hasAnyShards(a, model_dir))
         else
             (tfq6_opt != null);
-        var ckpt = try st.Checkpoint.openDir(a, model_dir);
+        var ckpt = if (c.arch == .ergo and (l_start > 0 or l_end < c.num_layers))
+            try st.Checkpoint.openDirForRange(a, model_dir, l_start, l_end, opts.load_embed, opts.load_head)
+        else
+            try st.Checkpoint.openDir(a, model_dir);
         defer ckpt.close();
 
         var w = ModelWeights{

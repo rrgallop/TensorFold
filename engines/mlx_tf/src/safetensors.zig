@@ -65,6 +65,62 @@ pub const Checkpoint = struct {
     tensors: std.StringHashMapUnmanaged(Tensor) = .empty,
     maps: std.ArrayList([]const u8) = .empty,
 
+    fn layerIndexOf(name: []const u8) ?usize {
+        var rest = name;
+        if (std.mem.startsWith(u8, rest, "language_model.")) rest = rest["language_model.".len..];
+        if (std.mem.startsWith(u8, rest, "model.")) rest = rest["model.".len..];
+        if (!std.mem.startsWith(u8, rest, "layers.")) return null;
+        rest = rest["layers.".len..];
+        const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+        return std.fmt.parseInt(usize, rest[0..dot], 10) catch null;
+    }
+
+    /// Open only the indexed shards needed for `[layer_start..layer_end)` and optional embed/head tensors.
+    pub fn openDirForRange(
+        a: std.mem.Allocator,
+        dir: []const u8,
+        layer_start: usize,
+        layer_end: usize,
+        load_embed: bool,
+        load_head: bool,
+    ) !Checkpoint {
+        var ckpt = Checkpoint{ .a = a };
+        errdefer ckpt.close();
+
+        const index_path = try std.fs.path.join(a, &.{ dir, "model.safetensors.index.json" });
+        defer a.free(index_path);
+
+        if (mapFile(a, index_path)) |index_bytes| {
+            defer unmapFile(index_bytes);
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, index_bytes, .{});
+            defer parsed.deinit();
+            const wm = parsed.value.object.get("weight_map") orelse return error.InvalidCheckpoint;
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            defer seen.deinit(a);
+            var it = wm.object.iterator();
+            while (it.next()) |entry| {
+                const tname = entry.key_ptr.*;
+                const want = if (layerIndexOf(tname)) |li|
+                    (li >= layer_start and li < layer_end)
+                else
+                    (load_embed or load_head);
+                if (!want) continue;
+                const fname = entry.value_ptr.string;
+                if (seen.contains(fname)) continue;
+                try seen.put(a, fname, {});
+                const shard_path = try std.fs.path.join(a, &.{ dir, fname });
+                defer a.free(shard_path);
+                try ckpt.addShard(shard_path);
+            }
+            return ckpt;
+        } else |_| {
+            const single = try std.fs.path.join(a, &.{ dir, "model.safetensors" });
+            defer a.free(single);
+            try ckpt.addShard(single);
+            return ckpt;
+        }
+    }
+
     /// Open either an indexed multi-shard checkpoint directory or a single model.safetensors directory.
     pub fn openDir(a: std.mem.Allocator, dir: []const u8) !Checkpoint {
         var ckpt = Checkpoint{ .a = a };

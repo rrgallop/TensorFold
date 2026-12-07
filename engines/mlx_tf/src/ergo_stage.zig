@@ -217,15 +217,12 @@ pub fn parseHostPort(spec: []const u8) !stage.Peer {
     return .{ .host = host, .port = port };
 }
 
-/// Open a 2-rank full-duplex `stage.Ring` client connection to `peer` over a single TCP socket
-/// (works cleanly over a single SSH `-L` forward or direct TCP listener on Stage 1).
-pub fn connectStage0Duplex(
+fn tryConnectStage0DuplexOnce(
     peer: stage.Peer,
     fingerprint: [32]u8,
     key: stage.secret.Key,
-    timeout_ns: u64,
+    deadline: u64,
 ) !stage.Ring {
-    const deadline = stage.net.nowNs() + timeout_ns;
     const fd = try stage.net.connect(peer.host, peer.port, deadline);
     errdefer stage.net.close(fd);
     const fd2 = dup(fd);
@@ -236,7 +233,7 @@ pub fn connectStage0Duplex(
         .rank = 0,
         .world = 2,
         .max_bytes = 256 << 20,
-        .timeout_ns = timeout_ns,
+        .timeout_ns = deadline -| stage.net.nowNs(),
         .next = fd,
         .prev = fd2,
     };
@@ -273,6 +270,29 @@ pub fn connectStage0Duplex(
     if (!stage.secret.same(&their_proof, &want_proof)) return error.BadSecret;
 
     return r;
+}
+
+/// Open a 2-rank full-duplex `stage.Ring` client connection to `peer` over a single TCP socket
+/// (works cleanly over a single SSH `-L` forward or direct TCP listener on Stage 1).
+pub fn connectStage0Duplex(
+    peer: stage.Peer,
+    fingerprint: [32]u8,
+    key: stage.secret.Key,
+    timeout_ns: u64,
+) !stage.Ring {
+    const deadline = stage.net.nowNs() + timeout_ns;
+    while (true) {
+        var r = tryConnectStage0DuplexOnce(peer, fingerprint, key, deadline) catch |err| {
+            // An SSH -L forward accepts locally and closes immediately while Stage 1 is still loading weights.
+            if (err == error.Closed and stage.net.nowNs() < deadline) {
+                stage.net.sleepNs(250 * std.time.ns_per_ms);
+                continue;
+            }
+            return err;
+        };
+        r.timeout_ns = timeout_ns;
+        return r;
+    }
 }
 
 /// Boot rounds 1 & 2 on rank 0 allowing heterogeneous stage backends (e.g. rank 0 `.metal`, rank 1 `.cuda` or `.metal`).

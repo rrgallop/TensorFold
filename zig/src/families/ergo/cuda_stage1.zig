@@ -27,6 +27,8 @@ pub const OpenOptions = struct {
     tp_rank: u32 = 0,
     context: u32 = 4096,
     device_ordinal: c_int = 0,
+    nccl_lib: ?cuda.nccl.Library = null,
+    nccl_id: ?cuda.nccl.UniqueId = null,
 };
 
 pub const LayerWeights = struct {
@@ -182,6 +184,7 @@ pub const Engine = struct {
     glm_rank_sum: ?cuda.Function = null,
     tp_partial_f32: ?DeviceBuffer = null,
     tp_gathered_f32: ?DeviceBuffer = null,
+    tp_ffn_bf16: ?DeviceBuffer = null,
 
     layers: []LayerWeights,
 
@@ -205,9 +208,58 @@ pub const Engine = struct {
 
     pub fn open(gpa: std.mem.Allocator, io: std.Io, opts: OpenOptions) !*Engine {
         if (opts.tp_world == 0 or opts.tp_rank >= opts.tp_world) return error.InvalidTpConfig;
-        const cfg_path = try std.fs.path.join(gpa, &.{ opts.model_dir, "config.json" });
-        defer gpa.free(cfg_path);
-        const cfg_bytes = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(4 << 20));
+
+        const self = try gpa.create(Engine);
+        errdefer gpa.destroy(self);
+
+        self.gpa = gpa;
+        self.first_layer = opts.first_layer;
+        self.end_layer = opts.end_layer;
+        self.tp_world = opts.tp_world;
+        self.tp_rank = opts.tp_rank;
+        self.plans = .empty;
+        self.tp_group = null;
+        self.glm_glue_mod = null;
+        self.glm_rank_sum = null;
+        self.tp_partial_f32 = null;
+        self.tp_gathered_f32 = null;
+        self.tp_ffn_bf16 = null;
+
+        self.driver = try Driver.open();
+        errdefer self.driver.close();
+        self.ctx = try Context.init(&self.driver, opts.device_ordinal);
+        errdefer self.ctx.deinit();
+        self.stream = try Stream.init(&self.driver, true);
+        errdefer self.stream.deinit();
+
+        if (opts.tp_world > 1) {
+            self.tp_group = if (opts.nccl_id) |id|
+                try TpGroup.openWithId(&self.driver, opts.nccl_lib orelse return error.InvalidTpConfig, opts.tp_rank, opts.tp_world, id)
+            else
+                try TpGroup.open(&self.driver, opts.tp_rank, opts.tp_world);
+        }
+        errdefer if (self.tp_group) |*g| g.close();
+
+        // Check whether every rank has local access to model_dir (config.json + first_layer MoE shard).
+        const has_local = hasLocalModel(gpa, io, opts.model_dir, opts.first_layer);
+        var distribute_from_root = false;
+        if (self.tp_group) |*g| {
+            var flags_buf: [16]u32 = @splat(0);
+            if (opts.tp_world > flags_buf.len) return error.InvalidTpConfig;
+            const flags = flags_buf[0..opts.tp_world];
+            try g.gather(u32, &self.driver, self.stream, @intFromBool(has_local), flags);
+            if (flags[0] == 0) return error.MissingLocalModelOnRoot;
+            for (flags) |fl| {
+                if (fl == 0) {
+                    distribute_from_root = true;
+                    break;
+                }
+            }
+        } else if (!has_local) {
+            return error.FileNotFound;
+        }
+
+        const cfg_bytes = try loadOrBroadcastConfig(gpa, io, &self.driver, self.stream, if (self.tp_group) |*g| g else null, opts.model_dir, distribute_from_root);
         defer gpa.free(cfg_bytes);
         const cfg = try ErgoConfig.parseJson(gpa, cfg_bytes);
 
@@ -223,34 +275,13 @@ pub const Engine = struct {
         const shared_inter_local = cfg.shared_intermediate_size / opts.tp_world;
         const ex_slice = try cuda.tfq6.expertSlice(cfg.num_experts, opts.tp_world, opts.tp_rank);
 
-        const self = try gpa.create(Engine);
-        errdefer gpa.destroy(self);
-
-        self.gpa = gpa;
         self.cfg = cfg;
-        self.first_layer = opts.first_layer;
-        self.end_layer = opts.end_layer;
-        self.tp_world = opts.tp_world;
-        self.tp_rank = opts.tp_rank;
         self.q_heads_local = q_heads_local;
         self.kv_heads_local = kv_heads_local;
         self.qkv_out_local = qkv_out_local;
         self.shared_inter_local = shared_inter_local;
         self.first_expert = @intCast(ex_slice.first);
         self.experts_local = @intCast(ex_slice.count);
-        self.plans = .empty;
-        self.tp_group = null;
-        self.glm_glue_mod = null;
-        self.glm_rank_sum = null;
-        self.tp_partial_f32 = null;
-        self.tp_gathered_f32 = null;
-
-        self.driver = try Driver.open();
-        errdefer self.driver.close();
-        self.ctx = try Context.init(&self.driver, opts.device_ordinal);
-        errdefer self.ctx.deinit();
-        self.stream = try Stream.init(&self.driver, true);
-        errdefer self.stream.deinit();
 
         self.ergo_k = try ErgoKernels.load(&self.driver);
         errdefer self.ergo_k.unload();
@@ -275,17 +306,17 @@ pub const Engine = struct {
         errdefer self.lt_workspace.free();
 
         if (opts.tp_world > 1) {
-            self.tp_group = try TpGroup.open(&self.driver, opts.tp_rank, opts.tp_world);
-            errdefer if (self.tp_group) |*g| g.close();
             var gmod = try cuda.Module.load(&self.driver, cuda.kernels.glm_glue);
             errdefer gmod.unload();
             self.glm_rank_sum = try gmod.function("tf_glm_rank_sum");
             self.glm_glue_mod = gmod;
-            const part_bytes = @as(usize, max_rows) * cfg.hidden_size * 4;
+            const part_bytes = 2 * @as(usize, max_rows) * cfg.hidden_size * 4;
             self.tp_partial_f32 = try DeviceBuffer.alloc(&self.driver, part_bytes);
             errdefer if (self.tp_partial_f32) |*b| b.free();
             self.tp_gathered_f32 = try DeviceBuffer.alloc(&self.driver, part_bytes * opts.tp_world);
             errdefer if (self.tp_gathered_f32) |*b| b.free();
+            self.tp_ffn_bf16 = try DeviceBuffer.alloc(&self.driver, 2 * @as(usize, max_rows) * cfg.hidden_size * 2);
+            errdefer if (self.tp_ffn_bf16) |*b| b.free();
         }
 
         const H: usize = cfg.hidden_size;
@@ -327,7 +358,10 @@ pub const Engine = struct {
         self.attn_scratch = try DeviceBuffer.alloc(&self.driver, @max(max_attn_scratch, 256));
         errdefer self.attn_scratch.free();
 
-        self.layers = try loadLayerRange(self, io, opts.model_dir);
+        self.layers = if (distribute_from_root)
+            try loadLayerRangeDistributed(self, io, opts.model_dir)
+        else
+            try loadLayerRange(self, io, opts.model_dir);
         errdefer {
             for (self.layers) |*l| l.deinit();
             gpa.free(self.layers);
@@ -360,6 +394,7 @@ pub const Engine = struct {
         self.ffn_in_bf16.free();
         self.x_bf16.free();
         self.res_f32.free();
+        if (self.tp_ffn_bf16) |*b| b.free();
         if (self.tp_gathered_f32) |*b| b.free();
         if (self.tp_partial_f32) |*b| b.free();
         if (self.glm_glue_mod) |*m| m.unload();
@@ -597,10 +632,13 @@ pub const Engine = struct {
                 .next_w_bf16 = false,
             });
 
-            // 6. Router logits (BF16 -> FP32) + sigmoid top-k + TFQ6 routed experts
+            // 6 & 7. Router + TFQ6 routed experts + Shared expert (single fused collective #2 for TP > 1)
             try self.runLinear(self.ffn_in_bf16.ptr, l.gate_kernel.ptr, self.router_logits_f32.ptr, total_rows, E, H, true);
+            const has_next = (li + 1 < self.layers.len);
             if (is_tp) {
-                const part_ptr = self.tp_partial_f32.?.ptr;
+                const moe_part_ptr = self.tp_partial_f32.?.ptr;
+                const sh_part_ptr = moe_part_ptr + @as(u64, total_rows) * H * 4;
+                const ffn_red_ptr = self.tp_ffn_bf16.?.ptr;
                 try self.ergo_k.moeLayerTfq6(
                     &self.tfq6_k,
                     self.stream,
@@ -613,7 +651,7 @@ pub const Engine = struct {
                     self.picks_global.ptr,
                     self.picks_local.ptr,
                     self.top_weights.ptr,
-                    part_ptr,
+                    moe_part_ptr,
                     H,
                     total_rows,
                     self.cfg,
@@ -621,7 +659,29 @@ pub const Engine = struct {
                     true,
                     false,
                 );
-                try self.tpReduceF32ToBf16(part_ptr, self.moe_out_bf16.ptr, total_rows);
+                try self.runLinear(self.ffn_in_bf16.ptr, l.shared_up.ptr, self.sh_up_bf16.ptr, total_rows, self.shared_inter_local, H, false);
+                try self.ergo_k.relu2Bf16(self.stream, self.sh_up_bf16.ptr, self.sh_up_bf16.ptr, @as(u64, total_rows) * self.shared_inter_local);
+                try self.runLinear(self.sh_up_bf16.ptr, l.shared_down.ptr, sh_part_ptr, total_rows, H, self.shared_inter_local, true);
+                // Collective #2: reduce [moe_partial, sh_dn_partial] in one All-Gather + deterministic rank-order sum.
+                try self.tpReduceF32ToBf16(moe_part_ptr, ffn_red_ptr, 2 * total_rows);
+
+                try self.ergo_k.residualNorm(self.stream, .{
+                    .branch_bf16 = ffn_red_ptr,
+                    .residual_in = self.res_f32.ptr,
+                    .post_w = l.post_ffn_norm_w.ptr,
+                    .residual_scale = l.post_ffn_scale.ptr,
+                    .next_w = if (has_next) self.layers[li + 1].attn_norm_w.ptr else 0,
+                    .shared_bf16 = ffn_red_ptr + @as(u64, total_rows) * H * 2,
+                    .shared_scale = l.shared_norm_w.ptr,
+                    .residual_out = self.res_f32.ptr,
+                    .next_input_bf16 = if (has_next) self.x_bf16.ptr else 0,
+                    .num_tokens = total_rows,
+                    .hidden = H,
+                    .eps = eps,
+                    .post_w_bf16 = false,
+                    .next_w_bf16 = false,
+                    .shared_scale_bf16 = false,
+                });
             } else {
                 try self.ergo_k.moeLayerTfq6(
                     &self.tfq6_k,
@@ -643,38 +703,28 @@ pub const Engine = struct {
                     false,
                     false,
                 );
-            }
-
-            // 7. Shared expert: up -> relu^2 -> down (+ TP reduce if tp > 1)
-            try self.runLinear(self.ffn_in_bf16.ptr, l.shared_up.ptr, self.sh_up_bf16.ptr, total_rows, self.shared_inter_local, H, false);
-            try self.ergo_k.relu2Bf16(self.stream, self.sh_up_bf16.ptr, self.sh_up_bf16.ptr, @as(u64, total_rows) * self.shared_inter_local);
-            if (is_tp) {
-                const part_ptr = self.tp_partial_f32.?.ptr;
-                try self.runLinear(self.sh_up_bf16.ptr, l.shared_down.ptr, part_ptr, total_rows, H, self.shared_inter_local, true);
-                try self.tpReduceF32ToBf16(part_ptr, self.sh_dn_bf16.ptr, total_rows);
-            } else {
+                try self.runLinear(self.ffn_in_bf16.ptr, l.shared_up.ptr, self.sh_up_bf16.ptr, total_rows, self.shared_inter_local, H, false);
+                try self.ergo_k.relu2Bf16(self.stream, self.sh_up_bf16.ptr, self.sh_up_bf16.ptr, @as(u64, total_rows) * self.shared_inter_local);
                 try self.runLinear(self.sh_up_bf16.ptr, l.shared_down.ptr, self.sh_dn_bf16.ptr, total_rows, H, self.shared_inter_local, false);
-            }
 
-            // 8. Sublayer boundary 2: shared output norm + add to routed + post_ffn_norm + spherical residual (+ next layer's attn_norm)
-            const has_next = (li + 1 < self.layers.len);
-            try self.ergo_k.residualNorm(self.stream, .{
-                .branch_bf16 = self.moe_out_bf16.ptr,
-                .residual_in = self.res_f32.ptr,
-                .post_w = l.post_ffn_norm_w.ptr,
-                .residual_scale = l.post_ffn_scale.ptr,
-                .next_w = if (has_next) self.layers[li + 1].attn_norm_w.ptr else 0,
-                .shared_bf16 = self.sh_dn_bf16.ptr,
-                .shared_scale = l.shared_norm_w.ptr,
-                .residual_out = self.res_f32.ptr,
-                .next_input_bf16 = if (has_next) self.x_bf16.ptr else 0,
-                .num_tokens = total_rows,
-                .hidden = H,
-                .eps = eps,
-                .post_w_bf16 = false,
-                .next_w_bf16 = false,
-                .shared_scale_bf16 = false,
-            });
+                try self.ergo_k.residualNorm(self.stream, .{
+                    .branch_bf16 = self.moe_out_bf16.ptr,
+                    .residual_in = self.res_f32.ptr,
+                    .post_w = l.post_ffn_norm_w.ptr,
+                    .residual_scale = l.post_ffn_scale.ptr,
+                    .next_w = if (has_next) self.layers[li + 1].attn_norm_w.ptr else 0,
+                    .shared_bf16 = self.sh_dn_bf16.ptr,
+                    .shared_scale = l.shared_norm_w.ptr,
+                    .residual_out = self.res_f32.ptr,
+                    .next_input_bf16 = if (has_next) self.x_bf16.ptr else 0,
+                    .num_tokens = total_rows,
+                    .hidden = H,
+                    .eps = eps,
+                    .post_w_bf16 = false,
+                    .next_w_bf16 = false,
+                    .shared_scale_bf16 = false,
+                });
+            }
         }
 
         // Advance per-stream cache positions & window tracking.
@@ -895,7 +945,7 @@ fn uploadF32Slice(gpa: std.mem.Allocator, d: *const Driver, t: core.safetensors.
     }
 }
 
-fn uploadWqkv(self: *const Engine, t: core.safetensors.Tensor) !DeviceBuffer {
+fn uploadWqkvForRank(self: *const Engine, t: core.safetensors.Tensor, rank: u32) ![]u8 {
     if (t.dtype != .bf16) return error.UnsupportedTensorDtype;
     const H: usize = self.cfg.hidden_size;
     const hd: usize = self.cfg.head_dim;
@@ -903,14 +953,14 @@ fn uploadWqkv(self: *const Engine, t: core.safetensors.Tensor) !DeviceBuffer {
     const kv_total: usize = self.cfg.num_key_value_heads * hd;
     const qkv_total: usize = q_total + 2 * kv_total;
     if (t.rank != 2 or t.shape[0] != qkv_total or t.shape[1] != H) return error.InvalidTensorShape;
-    if (self.tp_world == 1) return DeviceBuffer.fromHost(&self.driver, t.bytes);
+    const row_bytes: usize = H * 2;
+    if (self.tp_world == 1) return self.gpa.dupe(u8, t.bytes);
 
     const q_loc: usize = self.q_heads_local * hd;
     const kv_loc: usize = self.kv_heads_local * hd;
-    const r: usize = self.tp_rank;
-    const row_bytes: usize = H * 2;
+    const r: usize = rank;
     const buf = try self.gpa.alloc(u8, self.qkv_out_local * row_bytes);
-    defer self.gpa.free(buf);
+    errdefer self.gpa.free(buf);
 
     var dst_off: usize = 0;
     const q_src_off = (r * q_loc) * row_bytes;
@@ -921,64 +971,530 @@ fn uploadWqkv(self: *const Engine, t: core.safetensors.Tensor) !DeviceBuffer {
     dst_off += kv_loc * row_bytes;
     const v_src_off = (q_total + kv_total + r * kv_loc) * row_bytes;
     @memcpy(buf[dst_off..][0 .. kv_loc * row_bytes], t.bytes[v_src_off..][0 .. kv_loc * row_bytes]);
+    return buf;
+}
+
+fn uploadWqkv(self: *const Engine, t: core.safetensors.Tensor) !DeviceBuffer {
+    const buf = try uploadWqkvForRank(self, t, self.tp_rank);
+    defer self.gpa.free(buf);
     return DeviceBuffer.fromHost(&self.driver, buf);
 }
 
-fn uploadRowTpBf16(self: *const Engine, t: core.safetensors.Tensor, rows_out: usize, cols_in: usize, transposed_on_disk: bool) !DeviceBuffer {
+fn extractRowTpBf16(self: *const Engine, t: core.safetensors.Tensor, rows_out: usize, cols_in: usize, transposed_on_disk: bool, rank: u32) ![]u8 {
     if (t.dtype != .bf16 or t.rank != 2) return error.UnsupportedTensorDtype;
-    const src_u16 = std.mem.bytesAsSlice(u16, t.bytes);
     const cols_loc = cols_in / self.tp_world;
-    const col_start = @as(usize, self.tp_rank) * cols_loc;
+    const col_start = @as(usize, rank) * cols_loc;
 
     if (!transposed_on_disk) {
         if (t.shape[0] != rows_out or t.shape[1] != cols_in) return error.InvalidTensorShape;
-        if (self.tp_world == 1) return DeviceBuffer.fromHost(&self.driver, t.bytes);
-        const dst = try self.gpa.alloc(u16, rows_out * cols_loc);
-        defer self.gpa.free(dst);
+        if (self.tp_world == 1) return self.gpa.dupe(u8, t.bytes);
+        const dst = try self.gpa.alloc(u8, rows_out * cols_loc * 2);
+        errdefer self.gpa.free(dst);
         for (0..rows_out) |r| {
-            @memcpy(dst[r * cols_loc ..][0..cols_loc], src_u16[r * cols_in + col_start ..][0..cols_loc]);
+            @memcpy(
+                dst[r * cols_loc * 2 ..][0 .. cols_loc * 2],
+                t.bytes[(r * cols_in + col_start) * 2 ..][0 .. cols_loc * 2],
+            );
         }
-        return DeviceBuffer.fromHost(&self.driver, std.mem.sliceAsBytes(dst));
+        return dst;
     } else {
-        // On disk: [cols_in, rows_out] -> transpose to [rows_out, cols_in], slice cols [col_start..col_start+cols_loc)
         if (t.shape[0] == cols_in and t.shape[1] == rows_out) {
-            const dst = try self.gpa.alloc(u16, rows_out * cols_loc);
-            defer self.gpa.free(dst);
+            const dst = try self.gpa.alloc(u8, rows_out * cols_loc * 2);
+            errdefer self.gpa.free(dst);
             for (0..cols_loc) |c| {
                 const src_row = (col_start + c) * rows_out;
                 for (0..rows_out) |r| {
-                    dst[r * cols_loc + c] = src_u16[src_row + r];
+                    const src_off = (src_row + r) * 2;
+                    const dst_off = (r * cols_loc + c) * 2;
+                    dst[dst_off..][0..2].* = t.bytes[src_off..][0..2].*;
                 }
             }
-            return DeviceBuffer.fromHost(&self.driver, std.mem.sliceAsBytes(dst));
+            return dst;
         } else if (t.shape[0] == rows_out and t.shape[1] == cols_in) {
-            return uploadRowTpBf16(self, t, rows_out, cols_in, false);
+            return extractRowTpBf16(self, t, rows_out, cols_in, false, rank);
         }
         return error.InvalidTensorShape;
     }
 }
 
-fn uploadColTpBf16(self: *const Engine, t: core.safetensors.Tensor, rows_out: usize, cols_in: usize, transposed_on_disk: bool, replicated: bool) !DeviceBuffer {
+fn uploadRowTpBf16(self: *const Engine, t: core.safetensors.Tensor, rows_out: usize, cols_in: usize, transposed_on_disk: bool) !DeviceBuffer {
+    const buf = try extractRowTpBf16(self, t, rows_out, cols_in, transposed_on_disk, self.tp_rank);
+    defer self.gpa.free(buf);
+    return DeviceBuffer.fromHost(&self.driver, buf);
+}
+
+fn extractColTpBf16(self: *const Engine, t: core.safetensors.Tensor, rows_out: usize, cols_in: usize, transposed_on_disk: bool, replicated: bool, rank: u32) ![]u8 {
     if (t.dtype != .bf16 or t.rank != 2) return error.UnsupportedTensorDtype;
-    const src_u16 = std.mem.bytesAsSlice(u16, t.bytes);
     const rows_loc = if (replicated) rows_out else rows_out / self.tp_world;
-    const row_start = if (replicated) 0 else @as(usize, self.tp_rank) * rows_loc;
+    const row_start = if (replicated) 0 else @as(usize, rank) * rows_loc;
 
     if (transposed_on_disk and t.shape[0] == cols_in and t.shape[1] == rows_out) {
-        const dst = try self.gpa.alloc(u16, rows_loc * cols_in);
-        defer self.gpa.free(dst);
+        const dst = try self.gpa.alloc(u8, rows_loc * cols_in * 2);
+        errdefer self.gpa.free(dst);
         for (0..cols_in) |c| {
             const base = c * rows_out + row_start;
             for (0..rows_loc) |r| {
-                dst[r * cols_in + c] = src_u16[base + r];
+                const src_off = (base + r) * 2;
+                const dst_off = (r * cols_in + c) * 2;
+                dst[dst_off..][0..2].* = t.bytes[src_off..][0..2].*;
             }
         }
-        return DeviceBuffer.fromHost(&self.driver, std.mem.sliceAsBytes(dst));
+        return dst;
     } else if (t.shape[0] == rows_out and t.shape[1] == cols_in) {
         const slice_bytes = t.bytes[row_start * cols_in * 2 ..][0 .. rows_loc * cols_in * 2];
-        return DeviceBuffer.fromHost(&self.driver, slice_bytes);
+        return self.gpa.dupe(u8, slice_bytes);
     }
     return error.InvalidTensorShape;
+}
+
+fn uploadColTpBf16(self: *const Engine, t: core.safetensors.Tensor, rows_out: usize, cols_in: usize, transposed_on_disk: bool, replicated: bool) !DeviceBuffer {
+    const buf = try extractColTpBf16(self, t, rows_out, cols_in, transposed_on_disk, replicated, self.tp_rank);
+    defer self.gpa.free(buf);
+    return DeviceBuffer.fromHost(&self.driver, buf);
+}
+
+fn hasLocalModel(gpa: std.mem.Allocator, io: std.Io, model_dir: []const u8, first_layer: u32) bool {
+    const cfg_path = std.fs.path.join(gpa, &.{ model_dir, "config.json" }) catch return false;
+    defer gpa.free(cfg_path);
+    std.Io.Dir.cwd().access(io, cfg_path, .{}) catch return false;
+    return cuda.tfq6.hasMoeLayer(gpa, io, model_dir, first_layer);
+}
+
+fn loadOrBroadcastConfig(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    d: *const Driver,
+    stream: Stream,
+    tp_group: ?*const TpGroup,
+    model_dir: []const u8,
+    distribute_from_root: bool,
+) ![]u8 {
+    if (!distribute_from_root) {
+        const cfg_path = try std.fs.path.join(gpa, &.{ model_dir, "config.json" });
+        defer gpa.free(cfg_path);
+        return std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(4 << 20));
+    }
+    const g = tp_group orelse return error.InvalidTpConfig;
+    var root_bytes: ?[]u8 = null;
+    errdefer if (root_bytes) |b| gpa.free(b);
+    var cfg_len: u64 = 0;
+    if (g.rank == 0) {
+        const cfg_path = try std.fs.path.join(gpa, &.{ model_dir, "config.json" });
+        defer gpa.free(cfg_path);
+        root_bytes = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(4 << 20));
+        cfg_len = root_bytes.?.len;
+    }
+    var len_dev = try DeviceBuffer.alloc(d, 8);
+    defer len_dev.free();
+    if (g.rank == 0) try len_dev.upload(0, std.mem.asBytes(&cfg_len));
+    try g.broadcastBytes(stream, len_dev.ptr, 8, 0);
+    try stream.synchronize();
+    if (g.rank != 0) try len_dev.download(0, std.mem.asBytes(&cfg_len));
+    if (cfg_len == 0 or cfg_len > (4 << 20)) return error.InvalidErgoConfig;
+
+    var buf_dev = try DeviceBuffer.alloc(d, @intCast(cfg_len));
+    defer buf_dev.free();
+    if (g.rank == 0) try buf_dev.upload(0, root_bytes.?);
+    try g.broadcastBytes(stream, buf_dev.ptr, @intCast(cfg_len), 0);
+    try stream.synchronize();
+    if (g.rank == 0) return root_bytes.?;
+
+    const out = try gpa.alloc(u8, @intCast(cfg_len));
+    errdefer gpa.free(out);
+    try buf_dev.download(0, out);
+    return out;
+}
+
+fn bcastF32Tensor(self: *const Engine, t_opt: ?core.safetensors.Tensor, expected_elems: usize) !DeviceBuffer {
+    const g = &(self.tp_group.?);
+    const bytes = expected_elems * 4;
+    var dev = try DeviceBuffer.alloc(&self.driver, bytes);
+    errdefer dev.free();
+    if (self.tp_rank == 0) {
+        const t = t_opt.?;
+        if (t.numel() != expected_elems) return error.InvalidTensorShape;
+        switch (t.dtype) {
+            .f32 => try dev.upload(0, t.bytes),
+            .bf16 => {
+                const src = std.mem.bytesAsSlice(u16, t.bytes);
+                const tmp = try self.gpa.alloc(f32, expected_elems);
+                defer self.gpa.free(tmp);
+                for (src, tmp) |b, *o| o.* = bf16ToF32(b);
+                try dev.upload(0, std.mem.sliceAsBytes(tmp));
+            },
+            else => return error.UnsupportedTensorDtype,
+        }
+    }
+    try g.broadcastBytes(self.stream, dev.ptr, bytes, 0);
+    try self.stream.synchronize();
+    return dev;
+}
+
+fn bcastColBf16(self: *const Engine, t_opt: ?core.safetensors.Tensor, rows_out: usize, cols_in: usize, transposed_on_disk: bool) !DeviceBuffer {
+    const g = &(self.tp_group.?);
+    const bytes = rows_out * cols_in * 2;
+    var dev = try DeviceBuffer.alloc(&self.driver, bytes);
+    errdefer dev.free();
+    if (self.tp_rank == 0) {
+        const host = try extractColTpBf16(self, t_opt.?, rows_out, cols_in, transposed_on_disk, true, 0);
+        defer self.gpa.free(host);
+        try dev.upload(0, host);
+    }
+    try g.broadcastBytes(self.stream, dev.ptr, bytes, 0);
+    try self.stream.synchronize();
+    return dev;
+}
+
+fn scatterHostBytes(self: *const Engine, local_bytes: usize, peer_fn: anytype) !DeviceBuffer {
+    const g = &(self.tp_group.?);
+    var own = try DeviceBuffer.alloc(&self.driver, local_bytes);
+    errdefer own.free();
+    var stage_dev = try DeviceBuffer.alloc(&self.driver, local_bytes);
+    defer stage_dev.free();
+    if (self.tp_rank == 0) {
+        const mine = try peer_fn.sliceForRank(0);
+        defer self.gpa.free(mine);
+        try own.upload(0, mine);
+    }
+    for (1..self.tp_world) |peer| {
+        if (self.tp_rank == 0) {
+            const p_host = try peer_fn.sliceForRank(@intCast(peer));
+            defer self.gpa.free(p_host);
+            try stage_dev.upload(0, p_host);
+        }
+        const dst_ptr = if (self.tp_rank == peer) own.ptr else stage_dev.ptr;
+        try g.broadcastBytes(self.stream, dst_ptr, local_bytes, 0);
+        try self.stream.synchronize();
+    }
+    return own;
+}
+
+const MoeTransferHdr = extern struct {
+    words_bytes: u64,
+    scales_bytes: u64,
+    su_sv_bytes: u64,
+    metas_bytes: u64,
+    has_gate: u32,
+    prefers_a8: u32,
+};
+
+fn bcastOptionalSlice(
+    self: *const Engine,
+    peer: usize,
+    bytes: usize,
+    root_slice: ?[]const u8,
+) !?DeviceBuffer {
+    if (bytes == 0) return null;
+    const g = &(self.tp_group.?);
+    var buf = try DeviceBuffer.alloc(&self.driver, bytes);
+    errdefer buf.free();
+    if (self.tp_rank == 0) {
+        try buf.upload(0, root_slice.?);
+    }
+    try g.broadcastBytes(self.stream, buf.ptr, bytes, 0);
+    try self.stream.synchronize();
+    if (self.tp_rank == peer) return buf;
+    buf.free();
+    return null;
+}
+
+fn distributeMoeLayer(self: *const Engine, io: std.Io, model_dir: []const u8, li: u32) !OwnedMoeLayer {
+    const g = &(self.tp_group.?);
+    var hdr_dev = try DeviceBuffer.alloc(&self.driver, @sizeOf(MoeTransferHdr));
+    defer hdr_dev.free();
+
+    var root_file: ?std.Io.File = null;
+    defer if (root_file) |*f| f.close(io);
+    var root_map: ?std.Io.File.MemoryMap = null;
+    defer if (root_map) |*m| m.destroy(io);
+    var parsed_opt: ?cuda.tfq3_format.tfq6.Tfp6Shard = null;
+
+    var my_w: ?DeviceBuffer = null;
+    errdefer if (my_w) |*b| b.free();
+    var my_sc: ?DeviceBuffer = null;
+    errdefer if (my_sc) |*b| b.free();
+    var my_susv: ?DeviceBuffer = null;
+    errdefer if (my_susv) |*b| b.free();
+    var my_metas: ?DeviceBuffer = null;
+    errdefer if (my_metas) |*b| b.free();
+    var my_has_gate: bool = false;
+    var my_prefers_a8: bool = false;
+
+    if (self.tp_rank == 0) {
+        const path = (try cuda.tfq6.findMoeShard(self.gpa, io, model_dir, li)) orelse return error.MissingTfq6MoeShard;
+        defer self.gpa.free(path);
+        var f = try std.Io.Dir.cwd().openFile(io, path, .{});
+        errdefer f.close(io);
+        const len: usize = std.math.cast(usize, (try f.stat(io)).size) orelse return error.InvalidTfq6Shard;
+        var map = try std.Io.File.MemoryMap.create(io, f, .{ .len = len, .protection = .{ .read = true, .write = false }, .populate = false });
+        errdefer map.destroy(io);
+        const parsed = try cuda.tfq3_format.tfq6.validateTfp6Shard(map.memory);
+        root_file = f;
+        root_map = map;
+        parsed_opt = parsed;
+
+        var own_comp = try cuda.tfq6.moe_rt.compactMoeSlice(
+            self.gpa,
+            parsed,
+            self.cfg.num_experts,
+            self.cfg.hidden_size,
+            self.cfg.moe_intermediate_size,
+            self.first_expert,
+            self.experts_local,
+        );
+        defer own_comp.deinit(self.gpa);
+        my_w = try DeviceBuffer.fromHost(&self.driver, own_comp.words);
+        my_sc = try DeviceBuffer.fromHost(&self.driver, own_comp.scales);
+        my_susv = if (own_comp.su_sv.len > 0) try DeviceBuffer.fromHost(&self.driver, own_comp.su_sv) else null;
+        my_metas = try DeviceBuffer.fromHost(&self.driver, std.mem.sliceAsBytes(own_comp.metas));
+        my_has_gate = own_comp.has_gate;
+        my_prefers_a8 = own_comp.prefers_a8;
+    }
+
+    for (1..self.tp_world) |peer| {
+        var peer_comp: ?cuda.tfq6.moe_rt.CompactedMoeSlice = null;
+        defer if (peer_comp) |*c| c.deinit(self.gpa);
+
+        var hdr: MoeTransferHdr = undefined;
+        if (self.tp_rank == 0) {
+            const ex = try cuda.tfq6.expertSlice(self.cfg.num_experts, self.tp_world, peer);
+            const comp = try cuda.tfq6.moe_rt.compactMoeSlice(
+                self.gpa,
+                parsed_opt.?,
+                self.cfg.num_experts,
+                self.cfg.hidden_size,
+                self.cfg.moe_intermediate_size,
+                @intCast(ex.first),
+                @intCast(ex.count),
+            );
+            peer_comp = comp;
+            hdr = .{
+                .words_bytes = comp.words.len,
+                .scales_bytes = comp.scales.len,
+                .su_sv_bytes = comp.su_sv.len,
+                .metas_bytes = std.mem.sliceAsBytes(comp.metas).len,
+                .has_gate = @intFromBool(comp.has_gate),
+                .prefers_a8 = @intFromBool(comp.prefers_a8),
+            };
+            try hdr_dev.upload(0, std.mem.asBytes(&hdr));
+        }
+        try g.broadcastBytes(self.stream, hdr_dev.ptr, @sizeOf(MoeTransferHdr), 0);
+        try self.stream.synchronize();
+        if (self.tp_rank != 0) {
+            try hdr_dev.download(0, std.mem.asBytes(&hdr));
+        }
+
+        const w_opt = try bcastOptionalSlice(self, peer, @intCast(hdr.words_bytes), if (peer_comp) |c| c.words else null);
+        errdefer if (w_opt) |b| {
+            var tmp = b;
+            tmp.free();
+        };
+        const sc_opt = try bcastOptionalSlice(self, peer, @intCast(hdr.scales_bytes), if (peer_comp) |c| c.scales else null);
+        errdefer if (sc_opt) |b| {
+            var tmp = b;
+            tmp.free();
+        };
+        const susv_opt = try bcastOptionalSlice(self, peer, @intCast(hdr.su_sv_bytes), if (peer_comp) |c| c.su_sv else null);
+        errdefer if (susv_opt) |b| {
+            var tmp = b;
+            tmp.free();
+        };
+        const metas_opt = try bcastOptionalSlice(self, peer, @intCast(hdr.metas_bytes), if (peer_comp) |c| std.mem.sliceAsBytes(c.metas) else null);
+        errdefer if (metas_opt) |b| {
+            var tmp = b;
+            tmp.free();
+        };
+
+        if (self.tp_rank == peer) {
+            my_w = w_opt;
+            my_sc = sc_opt;
+            my_susv = susv_opt;
+            my_metas = metas_opt;
+            my_has_gate = hdr.has_gate != 0;
+            my_prefers_a8 = hdr.prefers_a8 != 0;
+        }
+    }
+
+    const d_w = my_w orelse return error.InvalidTfq6Shard;
+    const d_sc = my_sc orelse return error.InvalidTfq6Shard;
+    const d_susv = my_susv;
+    const d_metas = my_metas orelse return error.InvalidTfq6Shard;
+    const bytes = d_w.len + d_sc.len + (if (d_susv) |b| b.len else 0) + d_metas.len;
+    return .{
+        .layer = .{
+            .words = d_w.ptr,
+            .scales = d_sc.ptr,
+            .su_sv = if (d_susv) |b| b.ptr else 0,
+            .metas = d_metas.ptr,
+            .dims = self.cfg.hidden_size,
+            .inter = self.cfg.moe_intermediate_size,
+            .experts = self.experts_local,
+            .first_expert = self.first_expert,
+            .total_experts = self.cfg.num_experts,
+            .has_gate = my_has_gate,
+            .prefers_a8 = my_prefers_a8,
+        },
+        .words = d_w,
+        .scales = d_sc,
+        .su_sv = d_susv,
+        .metas = d_metas,
+        .bytes = bytes,
+    };
+}
+
+fn loadLayerRangeDistributed(self: *const Engine, io: std.Io, model_dir: []const u8) ![]LayerWeights {
+    var store_opt: ?TensorStore = if (self.tp_rank == 0)
+        try TensorStore.openForRange(self.gpa, io, model_dir, self.first_layer, self.end_layer)
+    else
+        null;
+    defer if (store_opt) |*s| s.closeCopied();
+
+    const n_layers: usize = self.end_layer - self.first_layer;
+    const out = try self.gpa.alloc(LayerWeights, n_layers);
+    errdefer self.gpa.free(out);
+
+    var loaded: usize = 0;
+    errdefer {
+        for (out[0..loaded]) |*l| l.deinit();
+    }
+
+    const H: usize = self.cfg.hidden_size;
+    const hd: usize = self.cfg.head_dim;
+    const E: usize = self.cfg.num_experts;
+    const S: usize = self.cfg.shared_intermediate_size;
+    const attn_in_total: usize = self.cfg.num_attention_heads * hd;
+    const attn_in_local: usize = self.q_heads_local * hd;
+    const is_root = self.tp_rank == 0;
+
+    for (0..n_layers) |idx| {
+        const li: u32 = self.first_layer + @as(u32, @intCast(idx));
+        var attn_norm_w = try bcastF32Tensor(self, if (is_root) try store_opt.?.getLayer(li, "attention_norm.weight") else null, H);
+        errdefer attn_norm_w.free();
+        var q_norm_w = try bcastF32Tensor(self, if (is_root) try store_opt.?.getLayer(li, "attention.q_norm.weight") else null, hd);
+        errdefer q_norm_w.free();
+        var k_norm_w = try bcastF32Tensor(self, if (is_root) try store_opt.?.getLayer(li, "attention.k_norm.weight") else null, hd);
+        errdefer k_norm_w.free();
+
+        const wqkv_t = if (is_root) try store_opt.?.getLayer(li, "attention.wqkv.weight") else undefined;
+        var wqkv = try scatterHostBytes(self, @as(usize, self.qkv_out_local) * H * 2, struct {
+            eng: *const Engine,
+            t: core.safetensors.Tensor,
+            fn sliceForRank(ctx: @This(), rank: u32) ![]u8 {
+                return uploadWqkvForRank(ctx.eng, ctx.t, rank);
+            }
+        }{ .eng = self, .t = wqkv_t });
+        errdefer wqkv.free();
+
+        const wo_t = if (is_root) try store_opt.?.getLayer(li, "attention.wo.weight") else undefined;
+        var wo = try scatterHostBytes(self, H * attn_in_local * 2, struct {
+            eng: *const Engine,
+            t: core.safetensors.Tensor,
+            h: usize,
+            in_tot: usize,
+            fn sliceForRank(ctx: @This(), rank: u32) ![]u8 {
+                return extractRowTpBf16(ctx.eng, ctx.t, ctx.h, ctx.in_tot, false, rank);
+            }
+        }{ .eng = self, .t = wo_t, .h = H, .in_tot = attn_in_total });
+        errdefer wo.free();
+
+        var post_attn_norm_w = try bcastF32Tensor(self, if (is_root) try store_opt.?.getLayer(li, "post_attention_norm.weight") else null, H);
+        errdefer post_attn_norm_w.free();
+        var post_attn_scale = try bcastF32Tensor(self, if (is_root) try store_opt.?.getLayer(li, "post_attention_residual.scale") else null, H);
+        errdefer post_attn_scale.free();
+        var ffn_norm_w = try bcastF32Tensor(self, if (is_root) try store_opt.?.getLayer(li, "ffn_norm.weight") else null, H);
+        errdefer ffn_norm_w.free();
+        var gate_kernel = try bcastColBf16(self, if (is_root) try store_opt.?.getLayerAlt(li, "feed_forward.gate_kernel", "feed_forward.gate_kernel.weight") else null, E, H, true);
+        errdefer gate_kernel.free();
+        var router_bias = try bcastF32Tensor(self, if (is_root) try store_opt.?.getLayer(li, "feed_forward.router_bias") else null, E);
+        errdefer router_bias.free();
+
+        const sh_up_t = if (is_root) try store_opt.?.getLayerAlt(li, "feed_forward.shared_up_proj", "feed_forward.shared_up_proj.weight") else undefined;
+        var shared_up = try scatterHostBytes(self, @as(usize, self.shared_inter_local) * H * 2, struct {
+            eng: *const Engine,
+            t: core.safetensors.Tensor,
+            s: usize,
+            h: usize,
+            fn sliceForRank(ctx: @This(), rank: u32) ![]u8 {
+                return extractColTpBf16(ctx.eng, ctx.t, ctx.s, ctx.h, true, false, rank);
+            }
+        }{ .eng = self, .t = sh_up_t, .s = S, .h = H });
+        errdefer shared_up.free();
+
+        const sh_dn_t = if (is_root) try store_opt.?.getLayerAlt(li, "feed_forward.shared_down_proj", "feed_forward.shared_down_proj.weight") else undefined;
+        var shared_down = try scatterHostBytes(self, H * @as(usize, self.shared_inter_local) * 2, struct {
+            eng: *const Engine,
+            t: core.safetensors.Tensor,
+            h: usize,
+            s: usize,
+            fn sliceForRank(ctx: @This(), rank: u32) ![]u8 {
+                return extractRowTpBf16(ctx.eng, ctx.t, ctx.h, ctx.s, true, rank);
+            }
+        }{ .eng = self, .t = sh_dn_t, .h = H, .s = S });
+        errdefer shared_down.free();
+
+        var shared_norm_w = try bcastF32Tensor(self, if (is_root) try store_opt.?.getLayer(li, "feed_forward.shared_expert_output_norm.scale") else null, H);
+        errdefer shared_norm_w.free();
+
+        const ex_norm_t = if (is_root) try store_opt.?.getLayer(li, "feed_forward.expert_output_norm.scale") else undefined;
+        var expert_norm_w = try scatterHostBytes(self, @as(usize, self.experts_local) * H * 4, struct {
+            eng: *const Engine,
+            t: core.safetensors.Tensor,
+            h: usize,
+            fn sliceForRank(ctx: @This(), rank: u32) ![]u8 {
+                const ex = try cuda.tfq6.expertSlice(ctx.eng.cfg.num_experts, ctx.eng.tp_world, rank);
+                const start_elem = ex.first * ctx.h;
+                const count_elems = ex.count * ctx.h;
+                if (start_elem + count_elems > ctx.t.numel()) return error.InvalidTensorShape;
+                switch (ctx.t.dtype) {
+                    .f32 => return ctx.eng.gpa.dupe(u8, ctx.t.bytes[start_elem * 4 ..][0 .. count_elems * 4]),
+                    .bf16 => {
+                        const dst = try ctx.eng.gpa.alloc(u8, count_elems * 4);
+                        for (0..count_elems) |k| {
+                            const b = std.mem.readInt(u16, ctx.t.bytes[(start_elem + k) * 2 ..][0..2], .little);
+                            const f = bf16ToF32(b);
+                            dst[k * 4 ..][0..4].* = std.mem.asBytes(&f).*;
+                        }
+                        return dst;
+                    },
+                    else => return error.UnsupportedTensorDtype,
+                }
+            }
+        }{ .eng = self, .t = ex_norm_t, .h = H });
+        errdefer expert_norm_w.free();
+
+        var post_ffn_norm_w = try bcastF32Tensor(self, if (is_root) try store_opt.?.getLayer(li, "post_ffn_norm.weight") else null, H);
+        errdefer post_ffn_norm_w.free();
+        var post_ffn_scale = try bcastF32Tensor(self, if (is_root) try store_opt.?.getLayer(li, "post_ffn_residual.scale") else null, H);
+        errdefer post_ffn_scale.free();
+
+        var moe = try distributeMoeLayer(self, io, model_dir, li);
+        errdefer moe.deinit();
+
+        out[idx] = .{
+            .layer_idx = li,
+            .is_local = self.cfg.isLocalLayer(li),
+            .qk_scale = try self.cfg.qkScale(li),
+            .attn_norm_w = attn_norm_w,
+            .q_norm_w = q_norm_w,
+            .k_norm_w = k_norm_w,
+            .wqkv = wqkv,
+            .wo = wo,
+            .post_attn_norm_w = post_attn_norm_w,
+            .post_attn_scale = post_attn_scale,
+            .ffn_norm_w = ffn_norm_w,
+            .gate_kernel = gate_kernel,
+            .router_bias = router_bias,
+            .shared_up = shared_up,
+            .shared_down = shared_down,
+            .shared_norm_w = shared_norm_w,
+            .expert_norm_w = expert_norm_w,
+            .post_ffn_norm_w = post_ffn_norm_w,
+            .post_ffn_scale = post_ffn_scale,
+            .moe = moe,
+        };
+        loaded += 1;
+    }
+    return out;
 }
 
 fn loadLayerRange(self: *const Engine, io: std.Io, model_dir: []const u8) ![]LayerWeights {

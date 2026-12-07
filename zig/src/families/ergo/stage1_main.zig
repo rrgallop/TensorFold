@@ -6,6 +6,107 @@ const stage = @import("stage");
 const s1 = @import("cuda_stage1.zig");
 const drv = @import("cuda_stage_driver.zig");
 
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+fn ensureNcclLibEnv(io: std.Io) void {
+    if (std.c.getenv("TF_NCCL_LIB")) |v| {
+        if (std.mem.span(v).len > 0) return;
+    }
+    if (std.DynLib.open("libnccl.so.2")) |lib_ok| {
+        var l = lib_ok;
+        l.close();
+        return;
+    } else |_| {}
+
+    var path_buf: [512]u8 = undefined;
+    if (std.c.getenv("HOME")) |home_ptr| {
+        const home = std.mem.span(home_ptr);
+        if (std.fmt.bufPrintSentinel(&path_buf, "{s}/.local/lib/libnccl.so.2", .{home}, 0)) |p| {
+            if (std.Io.Dir.cwd().access(io, p, .{})) |_| {
+                _ = setenv("TF_NCCL_LIB", p.ptr, 1);
+                return;
+            } else |_| {}
+        } else |_| {}
+    }
+    for ([_][:0]const u8{
+        "/usr/local/cuda/lib64/libnccl.so.2",
+        "/usr/local/lib/libnccl.so.2",
+    }) |p| {
+        if (std.Io.Dir.cwd().access(io, p, .{})) |_| {
+            _ = setenv("TF_NCCL_LIB", p.ptr, 1);
+            return;
+        } else |_| {}
+    }
+}
+
+/// Sets switchless/routed RoCE ring NCCL defaults only when unset by the caller (`overwrite = 0`).
+fn setDefaultNcclRingEnv() void {
+    const ib_disabled = if (std.c.getenv("NCCL_IB_DISABLE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    if (ib_disabled) return;
+    const defaults = [_][2][:0]const u8{
+        .{ "NCCL_IB_MERGE_NICS", "0" },
+        .{ "NCCL_IB_GID_INDEX", "3" },
+        .{ "NCCL_IB_SUBNET_PREFIX_LEN", "24" },
+        .{ "NCCL_CROSS_NIC", "1" },
+        .{ "NCCL_IB_SUBNET_AWARE_ROUTING", "1" },
+        .{ "NCCL_ALGO", "Ring" },
+        .{ "NCCL_MIN_NCHANNELS", "4" },
+        .{ "NCCL_MAX_NCHANNELS", "4" },
+    };
+    for (defaults) |kv| {
+        _ = setenv(kv[0].ptr, kv[1].ptr, 0);
+    }
+}
+
+const RendezvousResult = struct {
+    lib: cuda.nccl.Library,
+    id: cuda.nccl.UniqueId,
+};
+
+fn rendezvousUniqueId(master_host: []const u8, master_port: u16, rank: u32, world: u32) !RendezvousResult {
+    const magic: u32 = 0x4E43_434C;
+    var lib = try cuda.nccl.Library.open();
+    errdefer lib.close();
+    try lib.requireSupportedVersion();
+
+    const deadline = stage.net.nowNs() + 120 * std.time.ns_per_s;
+    var id: cuda.nccl.UniqueId = undefined;
+
+    if (rank == 0) {
+        try lib.check(lib.api.ncclGetUniqueId(&id), "ncclGetUniqueId");
+        const listener = try stage.net.listen(master_host, master_port);
+        defer stage.net.close(listener);
+
+        var seen: u64 = 1;
+        var accepted: u32 = 1;
+        while (accepted < world) {
+            const conn = try stage.net.accept(listener, deadline);
+            defer stage.net.close(conn);
+            var hello: [12]u8 = undefined;
+            try stage.net.recvExact(conn, &hello, deadline);
+            const m = std.mem.readInt(u32, hello[0..4], .little);
+            const pr = std.mem.readInt(u32, hello[4..8], .little);
+            const pw = std.mem.readInt(u32, hello[8..12], .little);
+            if (m != magic or pw != world or pr == 0 or pr >= world) return error.BadTpRendezvous;
+            const bit: u64 = @as(u64, 1) << @intCast(pr);
+            if ((seen & bit) != 0) return error.DuplicateTpRank;
+            seen |= bit;
+            try stage.net.sendAll(conn, &id.internal, deadline);
+            accepted += 1;
+        }
+    } else {
+        const conn = try stage.net.connect(master_host, master_port, deadline);
+        defer stage.net.close(conn);
+        var hello: [12]u8 = undefined;
+        std.mem.writeInt(u32, hello[0..4], magic, .little);
+        std.mem.writeInt(u32, hello[4..8], rank, .little);
+        std.mem.writeInt(u32, hello[8..12], world, .little);
+        try stage.net.sendAll(conn, &hello, deadline);
+        try stage.net.recvExact(conn, &id.internal, deadline);
+    }
+    return .{ .lib = lib, .id = id };
+}
+
 fn parseHostPort(raw: []const u8) !struct { host: []const u8, port: u16 } {
     const colon = std.mem.lastIndexOfScalar(u8, raw, ':') orelse return error.InvalidListenAddress;
     const host = raw[0..colon];
@@ -103,6 +204,7 @@ fn serveOneConnection(
     try ring.send(.plan, 2, 0, &.{ buf[0..@intCast(h2.bytes)], rd1 });
 
     se.next_slot_idx = 0;
+    try se.configureWorkers(parallel, context);
     try drv.Driver.serve(gpa, se, &ring, parallel, context, 3);
 }
 
@@ -167,13 +269,15 @@ pub fn main(init: std.process.Init) !u8 {
     if (tp_world != 1 and tp_world != 4 and tp_world != 2) return error.UnsupportedTpSize;
     if (tp_rank >= tp_world) return error.InvalidTpRank;
 
+    var rdv: ?RendezvousResult = null;
     if (tp_world > 1) {
-        try cuda.rendezvous.fromMaster(
-            .{ .tp = tp_world, .master = master_addr, .master_port = master_port },
-            cuda.rendezvous.Process{},
-            cuda.rendezvous.Process{},
-        );
+        ensureNcclLibEnv(io);
+        setDefaultNcclRingEnv();
+        if (std.c.getenv("NCCL_COMM_ID") == null and master_addr != null) {
+            rdv = try rendezvousUniqueId(master_addr.?, master_port, tp_rank, tp_world);
+        }
     }
+    errdefer if (rdv) |*r| r.lib.close();
 
     const eng = try s1.Engine.open(gpa, io, .{
         .model_dir = dir,
@@ -182,7 +286,10 @@ pub fn main(init: std.process.Init) !u8 {
         .tp_world = tp_world,
         .tp_rank = tp_rank,
         .context = context,
+        .nccl_lib = if (rdv) |r| r.lib else null,
+        .nccl_id = if (rdv) |r| r.id else null,
     });
+    rdv = null;
     defer eng.deinit();
 
     var se = try drv.Stage1Engine.init(gpa, eng);
@@ -219,6 +326,7 @@ pub fn main(init: std.process.Init) !u8 {
         };
         const first_round = try stage.driver.bootRing(gpa, &ring, &desc1, &model, &ranges, .cuda);
         defer se.broadcastStop();
+        try se.configureWorkers(parallel, context);
         try drv.Driver.serve(gpa, &se, &ring, parallel, context, first_round);
         return 0;
     }
