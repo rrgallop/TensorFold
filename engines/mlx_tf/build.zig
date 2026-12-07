@@ -73,7 +73,33 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(lib);
 
+    const oracle_mod = b.createModule(.{
+        .root_source_file = b.path("src/ergo_pp2_oracle.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "shaders", .module = shaders_mod },
+        },
+    });
+    oracle_mod.linkSystemLibrary("objc", .{});
+    oracle_mod.linkFramework("Metal", .{});
+    oracle_mod.linkFramework("Foundation", .{});
+    const oracle_exe = b.addExecutable(.{
+        .name = "ergo-pp2-oracle",
+        .root_module = oracle_mod,
+    });
+    const install_oracle = b.addInstallArtifact(oracle_exe, .{});
+    const oracle_step = b.step("ergo-pp2-oracle", "Build Ergo PP=2 synthetic fixture generator and FP64 oracle");
+    oracle_step.dependOn(&install_oracle.step);
+
     const test_step = b.step("test", "Run unit tests");
+
+    const test_oracle = b.addTest(.{ .root_module = oracle_mod });
+    const run_test_oracle = b.addRunArtifact(test_oracle);
+    test_step.dependOn(&run_test_oracle.step);
+    const test_oracle_step = b.step("test-ergo-pp2-oracle", "Run Ergo PP=2 oracle unit tests");
+    test_oracle_step.dependOn(&run_test_oracle.step);
 
     const test_tfq5_mod = b.createModule(.{
         .root_source_file = b.path("src/tfq5.zig"),
