@@ -798,6 +798,26 @@ pub const Store = struct {
         return self.moe_layers.getPtr(@intCast(layer_idx));
     }
 
+    pub fn prefaultAll(self: *const Store) usize {
+        var total: usize = 0;
+        var acc: u8 = 0;
+        var it = self.moe_layers.valueIterator();
+        while (it.next()) |layer| {
+            const bytes = layer.map.bytes;
+            if (bytes.len == 0) continue;
+            _ = madvise(@ptrCast(bytes.ptr), bytes.len, 3); // MADV_WILLNEED on Darwin
+            var off: usize = 0;
+            while (off < bytes.len) : (off += page_size) {
+                acc ^= bytes[off];
+            }
+            acc ^= bytes[bytes.len - 1];
+            _ = madvise(@ptrCast(bytes.ptr), bytes.len, 1); // MADV_RANDOM for expert decode
+            total += bytes.len;
+        }
+        std.mem.doNotOptimizeAway(&acc);
+        return total;
+    }
+
     pub fn deinit(self: *Store) void {
         var it = self.moe_layers.valueIterator();
         while (it.next()) |ml| ml.deinit();

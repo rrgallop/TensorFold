@@ -384,10 +384,17 @@ pub fn f32UlpDiff(a: f32, b: f32) u32 {
     return if (diff > std.math.maxInt(u32)) std.math.maxInt(u32) else @intCast(diff);
 }
 
+extern "c" fn getpid() c_int;
+extern "c" fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *anyopaque) c_int;
+
 pub fn macRssGib() f64 {
+    // RUSAGE_INFO_V4 (flavor=4, sizeof=296): ri_phys_footprint is u64 at byte offset 72 (index 9).
+    var buf: [37]u64 = @splat(0);
+    if (proc_pid_rusage(getpid(), 4, @ptrCast(&buf)) == 0 and buf[9] > 0) {
+        return @as(f64, @floatFromInt(buf[9])) / (1024.0 * 1024.0 * 1024.0);
+    }
     var ru: std.c.rusage = std.mem.zeroes(std.c.rusage);
     if (getrusage(0, &ru) != 0) return 0.0;
-    // On macOS, ru_maxrss is in bytes.
     return @as(f64, @floatFromInt(ru.maxrss)) / (1024.0 * 1024.0 * 1024.0);
 }
 

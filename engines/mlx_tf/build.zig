@@ -164,6 +164,34 @@ pub fn build(b: *std.Build) void {
     const stage0_step = b.step("ergo-stage0", "Build Ergo Stage 0 Metal client over fabric/stage TCP");
     stage0_step.dependOn(&install_stage0.step);
 
+    const stage0_serve_mod = b.createModule(.{
+        .root_source_file = b.path("src/ergo_stage0_serve.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "shaders", .module = shaders_mod },
+            .{ .name = "stage", .module = stage_mod },
+        },
+    });
+    stage0_serve_mod.addCSourceFile(.{ .file = b.path("src/sme2_bf16.c"), .flags = sme2_flags });
+    stage0_serve_mod.addCSourceFile(.{ .file = b.path("src/ergo_ane.m"), .flags = ane_flags });
+    if (clang_rt_osx) |rt| stage0_serve_mod.addObjectFile(.{ .cwd_relative = rt });
+    stage0_serve_mod.linkSystemLibrary("objc", .{});
+    stage0_serve_mod.linkFramework("Metal", .{});
+    stage0_serve_mod.linkFramework("CoreML", .{});
+    stage0_serve_mod.linkFramework("Foundation", .{});
+    stage0_serve_mod.linkFramework("ImageIO", .{});
+    stage0_serve_mod.linkFramework("CoreGraphics", .{});
+    stage0_serve_mod.linkFramework("CoreFoundation", .{});
+    const stage0_serve_exe = b.addExecutable(.{
+        .name = "ergo-stage0-serve",
+        .root_module = stage0_serve_mod,
+    });
+    const install_stage0_serve = b.addInstallArtifact(stage0_serve_exe, .{});
+    const stage0_serve_step = b.step("ergo-stage0-serve", "Build Ergo Stage 0 OpenAI HTTP/SSE server over fabric/stage TCP");
+    stage0_serve_step.dependOn(&install_stage0_serve.step);
+
     const test_step = b.step("test", "Run unit tests");
 
     const test_oracle = b.addTest(.{ .root_module = oracle_mod });

@@ -1,6 +1,6 @@
 //! `ergo-stage0`: Stage 0 Metal client connecting to Stage 1 (`--peer host:port`)
 //! over `fabric/stage` TCP for hybrid PP=2 Ergo inference, oracle verification,
-//! multi-stream decode, and sanity prompt suites.
+//! multi-stream decode, warm repeat determinism, soak testing, and sanity prompt suites.
 const std = @import("std");
 const stage = @import("stage");
 const mtl = @import("metal4.zig");
@@ -30,15 +30,41 @@ const TimingAccum = struct {
     t_stage1_spark: f64 = 0.0,
     t_wire: f64 = 0.0,
     wire_rtt_ms: f64 = 0.0,
+    prefill_ms: f64 = 0.0,
+    prefill_tokens: usize = 0,
+    decode_ms: f64 = 0.0,
+    decode_mac_ms: f64 = 0.0,
+    decode_spark_ms: f64 = 0.0,
+    decode_wire_ms: f64 = 0.0,
+    decode_tokens: usize = 0,
 
-    fn addRound(self: *TimingAccum, st: model_mod.StageTiming) void {
+    fn resetWork(self: *TimingAccum) void {
+        const rtt = self.wire_rtt_ms;
+        self.* = .{ .wire_rtt_ms = rtt };
+    }
+
+    fn addRound(self: *TimingAccum, st: model_mod.StageTiming, is_decode: bool, tokens: usize) void {
         self.t_stage0_mac += st.stage0_mac_ms;
         const remote = @max(st.remote_ms, 0.0);
+        var wire_part: f64 = 0.0;
+        var spark_part: f64 = 0.0;
         if (remote > 0.0) {
             const wire_est = @max(st.give_ms, self.wire_rtt_ms);
-            const wire_clamped = @min(remote * 0.9, @max(wire_est, @min(remote * 0.1, 0.001)));
-            self.t_wire += wire_clamped;
-            self.t_stage1_spark += @max(remote - wire_clamped, 0.001);
+            wire_part = @min(remote * 0.9, @max(wire_est, @min(remote * 0.1, 0.001)));
+            spark_part = @max(remote - wire_part, 0.001);
+            self.t_wire += wire_part;
+            self.t_stage1_spark += spark_part;
+        }
+        const total = st.stage0_mac_ms + remote;
+        if (is_decode) {
+            self.decode_ms += total;
+            self.decode_mac_ms += st.stage0_mac_ms;
+            self.decode_spark_ms += spark_part;
+            self.decode_wire_ms += wire_part;
+            self.decode_tokens += tokens;
+        } else {
+            self.prefill_ms += total;
+            self.prefill_tokens += tokens;
         }
     }
 };
@@ -75,7 +101,7 @@ fn runStreamPrefill(
         };
         opened = true;
         try lead.step(&.{entry}, prompt[off..][0..n], .prompt);
-        timing.addRound(eng.model.last_stage_timing);
+        timing.addRound(eng.model.last_stage_timing, false, n);
         off += n;
     }
     return eng.last_tok;
@@ -98,7 +124,10 @@ pub fn main(init: std.process.Init) !u8 {
     var steps: usize = 16;
     var prefill: usize = 64;
     var streams: usize = 1;
+    var repeats: usize = 1;
+    var soak_requests: usize = 0;
     var sanity_suite: bool = false;
+    var do_prefault: bool = true;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -124,17 +153,25 @@ pub fn main(init: std.process.Init) !u8 {
         } else if (std.mem.eql(u8, arg, "--streams") and i + 1 < args.len) {
             i += 1;
             streams = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--repeat") and i + 1 < args.len) {
+            i += 1;
+            repeats = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--soak") and i + 1 < args.len) {
+            i += 1;
+            soak_requests = try std.fmt.parseInt(usize, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--oracle") and i + 1 < args.len) {
             i += 1;
             oracle_path = args[i];
         } else if (std.mem.eql(u8, arg, "--sanity-suite")) {
             sanity_suite = true;
+        } else if (std.mem.eql(u8, arg, "--no-prefault")) {
+            do_prefault = false;
         } else if (std.mem.eql(u8, arg, "--out") and i + 1 < args.len) {
             i += 1;
             out_path = args[i];
         } else {
             std.debug.print(
-                "usage: ergo-stage0 --model-dir <dir> --split <K> --peer <host:port> [--max-layers <M>] [--steps <S>] [--prefill <P>] [--streams <N>] [--oracle <json>] [--sanity-suite] --out <json>\n",
+                "usage: ergo-stage0 --model-dir <dir> --split <K> --peer <host:port> [--max-layers <M>] [--steps <S>] [--prefill <P>] [--streams <N>] [--repeat <R>] [--soak <N>] [--oracle <json>] [--sanity-suite] [--no-prefault] --out <json>\n",
                 .{},
             );
             return 2;
@@ -158,8 +195,8 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("--streams must be in 1..{d}\n", .{ErgoStage.most_streams});
         return 2;
     }
-    if (steps == 0 or prefill == 0) {
-        std.debug.print("--steps and --prefill must be > 0\n", .{});
+    if (steps == 0 or prefill == 0 or repeats == 0) {
+        std.debug.print("--steps, --prefill, and --repeat must be > 0\n", .{});
         return 2;
     }
 
@@ -193,6 +230,18 @@ pub fn main(init: std.process.Init) !u8 {
         .load_head = true,
     });
     defer m.deinit();
+
+    var prefault_gib: f64 = 0.0;
+    var prefault_ms: f64 = 0.0;
+    if (do_prefault) {
+        if (m.w.tfq6_store) |*store| {
+            const t_pf0 = nowMs();
+            const pf_bytes = store.prefaultAll();
+            prefault_ms = nowMs() - t_pf0;
+            prefault_gib = @as(f64, @floatFromInt(pf_bytes)) / (1024.0 * 1024.0 * 1024.0);
+            std.debug.print("[stage0] prefaulted {d:.2} GiB of TFQ6 shards in {d:.1} ms\n", .{ prefault_gib, prefault_ms });
+        }
+    }
 
     const cfg_path = try std.fs.path.join(a, &.{ dir, "config.json" });
     defer a.free(cfg_path);
@@ -243,127 +292,191 @@ pub fn main(init: std.process.Init) !u8 {
         sanity_outputs.deinit(a);
     }
 
-    var all_sha = std.crypto.hash.sha2.Sha256.init(.{});
+    var first_sha_hex: [64]u8 = @splat('0');
+    var last_sha_hex: [64]u8 = @splat('0');
+    var repeat_0bit_exact: bool = true;
+    var next_sid: u32 = 1;
 
-    if (sanity_suite) {
-        var tok_opt: ?Tokenizer = Tokenizer.load(a, dir) catch null;
-        defer if (tok_opt) |*tk| tk.deinit();
+    var tok_opt: ?Tokenizer = if (sanity_suite) (Tokenizer.load(a, dir) catch null) else null;
+    defer if (tok_opt) |*tk| tk.deinit();
 
-        for (sanity_prompts, 0..) |prompt_text, p_idx| {
-            const p_toks: []u32 = if (tok_opt) |*tk| blk: {
-                const formatted = try tk.formatChat(a, prompt_text, false);
-                defer a.free(formatted);
-                break :blk try tk.encode(a, formatted);
-            } else try es.buildDeterministicPrompt(a, c, prefill);
-            defer a.free(p_toks);
+    for (0..repeats) |rep| {
+        timing.resetWork();
+        for (sanity_outputs.items) |s| a.free(s);
+        sanity_outputs.clearRetainingCapacity();
+        @memset(greedy_tokens, 0);
+        @memset(step_logits, 0.0);
 
-            const sid: u32 = @intCast(p_idx + 1);
-            var next_tok = try runStreamPrefill(&lead, &eng, sid, p_toks, &timing);
-            var gen_text: std.ArrayList(u8) = .empty;
-            defer gen_text.deinit(a);
+        var all_sha = std.crypto.hash.sha2.Sha256.init(.{});
 
-            const row_tmp = try a.alloc(f32, V);
-            defer a.free(row_tmp);
+        if (sanity_suite) {
+            for (sanity_prompts, 0..) |prompt_text, p_idx| {
+                const p_toks: []u32 = if (tok_opt) |*tk| blk: {
+                    const formatted = try tk.formatChat(a, prompt_text, false);
+                    defer a.free(formatted);
+                    break :blk try tk.encode(a, formatted);
+                } else try es.buildDeterministicPrompt(a, c, prefill);
+                defer a.free(p_toks);
 
-            for (0..steps) |s| {
-                if (s > 0) {
-                    const tok_in = [1]u32{next_tok};
-                    const accepted: u32 = if (s == 1) 0 else 1;
-                    eng.want_logits = true;
-                    try lead.step(&.{.{ .id = sid, .op = .@"continue", .rows = 1, .accepted = accepted }}, &tok_in, .window);
-                    timing.addRound(m.last_stage_timing);
-                    next_tok = eng.last_tok;
+                const sid = next_sid;
+                next_sid += 1;
+                var next_tok = try runStreamPrefill(&lead, &eng, sid, p_toks, &timing);
+                var gen_text: std.ArrayList(u8) = .empty;
+                defer gen_text.deinit(a);
+
+                const row_tmp = try a.alloc(f32, V);
+                defer a.free(row_tmp);
+
+                for (0..steps) |s| {
+                    if (s > 0) {
+                        const tok_in = [1]u32{next_tok};
+                        const accepted: u32 = if (s == 1) 0 else 1;
+                        eng.want_logits = true;
+                        try lead.step(&.{.{ .id = sid, .op = .@"continue", .rows = 1, .accepted = accepted }}, &tok_in, .window);
+                        timing.addRound(m.last_stage_timing, true, 1);
+                        next_tok = eng.last_tok;
+                    }
+                    nan_count += es.copyRowLogitsF32(&m, 0, row_tmp);
+                    all_sha.update(std.mem.sliceAsBytes(row_tmp));
+                    if (p_idx == 0) {
+                        greedy_tokens[s] = next_tok;
+                        @memcpy(step_logits[s * V ..][0..V], row_tmp);
+                    }
+                    if (tok_opt) |*tk| {
+                        if (c.isEos(next_tok)) break;
+                        try gen_text.appendSlice(a, tk.decodeToken(next_tok));
+                    } else {
+                        try gen_text.print(a, "{d} ", .{next_tok});
+                    }
                 }
-                nan_count += es.copyRowLogitsF32(&m, 0, row_tmp);
-                all_sha.update(std.mem.sliceAsBytes(row_tmp));
-                if (p_idx == 0) {
-                    greedy_tokens[s] = next_tok;
-                    @memcpy(step_logits[s * V ..][0..V], row_tmp);
-                }
-                if (tok_opt) |*tk| {
-                    if (c.isEos(next_tok)) break;
-                    try gen_text.appendSlice(a, tk.decodeToken(next_tok));
-                } else {
-                    try gen_text.print(a, "{d} ", .{next_tok});
-                }
+                try lead.step(&.{.{ .id = sid, .op = .close }}, &.{}, .window);
+                try sanity_outputs.append(a, try gen_text.toOwnedSlice(a));
             }
-            try lead.step(&.{.{ .id = sid, .op = .close }}, &.{}, .window);
-            try sanity_outputs.append(a, try gen_text.toOwnedSlice(a));
-        }
-    } else if (streams == 1) {
-        const prompt = if (oracle_opt) |*od|
-            try a.dupe(u32, od.prompt_tokens)
-        else
-            try es.buildDeterministicPrompt(a, c, prefill);
-        defer a.free(prompt);
-
-        var next_tok = try runStreamPrefill(&lead, &eng, 1, prompt, &timing);
-        greedy_tokens[0] = next_tok;
-        nan_count += es.copyRowLogitsF32(&m, 0, step_logits[0..V]);
-
-        eng.want_logits = true;
-        for (1..steps) |s| {
-            const tok_in = [1]u32{next_tok};
-            const accepted: u32 = if (s == 1) 0 else 1;
-            try lead.step(&.{.{ .id = 1, .op = .@"continue", .rows = 1, .accepted = accepted }}, &tok_in, .window);
-            timing.addRound(m.last_stage_timing);
-            next_tok = eng.last_tok;
-            greedy_tokens[s] = next_tok;
-            nan_count += es.copyRowLogitsF32(&m, 0, step_logits[s * V ..][0..V]);
-        }
-        try lead.step(&.{.{ .id = 1, .op = .close }}, &.{}, .window);
-        all_sha.update(std.mem.sliceAsBytes(step_logits));
-    } else {
-        // Multi-stream concurrent decode (`--streams N >= 2`).
-        // Stream 0 uses oracle prompt when `--oracle` is provided so RFC #2005 scoring is exact.
-        var cur_toks: [ErgoStage.most_streams]u32 = @splat(0);
-        for (0..streams) |s_idx| {
-            const p = if (s_idx == 0 and oracle_opt != null)
-                try a.dupe(u32, oracle_opt.?.prompt_tokens)
+        } else if (streams == 1) {
+            const prompt = if (oracle_opt) |*od|
+                try a.dupe(u32, od.prompt_tokens)
             else
                 try es.buildDeterministicPrompt(a, c, prefill);
-            defer a.free(p);
+            defer a.free(prompt);
 
-            cur_toks[s_idx] = try runStreamPrefill(&lead, &eng, @intCast(s_idx + 1), p, &timing);
-            if (s_idx == 0) {
-                greedy_tokens[0] = cur_toks[0];
-                nan_count += es.copyRowLogitsF32(&m, 0, step_logits[0..V]);
+            const sid = next_sid;
+            next_sid += 1;
+            var next_tok = try runStreamPrefill(&lead, &eng, sid, prompt, &timing);
+            greedy_tokens[0] = next_tok;
+            nan_count += es.copyRowLogitsF32(&m, 0, step_logits[0..V]);
+
+            eng.want_logits = true;
+            for (1..steps) |s| {
+                const tok_in = [1]u32{next_tok};
+                const accepted: u32 = if (s == 1) 0 else 1;
+                try lead.step(&.{.{ .id = sid, .op = .@"continue", .rows = 1, .accepted = accepted }}, &tok_in, .window);
+                timing.addRound(m.last_stage_timing, true, 1);
+                next_tok = eng.last_tok;
+                greedy_tokens[s] = next_tok;
+                nan_count += es.copyRowLogitsF32(&m, 0, step_logits[s * V ..][0..V]);
             }
-        }
-
-        var entries: [ErgoStage.most_streams]stage.driver.Entry = undefined;
-        var ids_in: [ErgoStage.most_streams]u32 = undefined;
-        eng.want_logits = true;
-        for (1..steps) |step_i| {
-            const accepted: u32 = if (step_i == 1) 0 else 1;
+            try lead.step(&.{.{ .id = sid, .op = .close }}, &.{}, .window);
+            all_sha.update(std.mem.sliceAsBytes(step_logits));
+        } else {
+            var sids: [ErgoStage.most_streams]u32 = undefined;
+            var cur_toks: [ErgoStage.most_streams]u32 = @splat(0);
             for (0..streams) |s_idx| {
-                entries[s_idx] = .{
-                    .id = @intCast(s_idx + 1),
-                    .op = .@"continue",
-                    .rows = 1,
-                    .accepted = accepted,
-                };
-                ids_in[s_idx] = cur_toks[s_idx];
+                sids[s_idx] = next_sid;
+                next_sid += 1;
+                const p = if (s_idx == 0 and oracle_opt != null)
+                    try a.dupe(u32, oracle_opt.?.prompt_tokens)
+                else
+                    try es.buildDeterministicPrompt(a, c, prefill);
+                defer a.free(p);
+
+                cur_toks[s_idx] = try runStreamPrefill(&lead, &eng, sids[s_idx], p, &timing);
+                if (s_idx == 0) {
+                    greedy_tokens[0] = cur_toks[0];
+                    nan_count += es.copyRowLogitsF32(&m, 0, step_logits[0..V]);
+                }
             }
-            try lead.step(entries[0..streams], ids_in[0..streams], .window);
-            timing.addRound(m.last_stage_timing);
+
+            var entries: [ErgoStage.most_streams]stage.driver.Entry = undefined;
+            var ids_in: [ErgoStage.most_streams]u32 = undefined;
+            eng.want_logits = true;
+            for (1..steps) |step_i| {
+                const accepted: u32 = if (step_i == 1) 0 else 1;
+                for (0..streams) |s_idx| {
+                    entries[s_idx] = .{
+                        .id = sids[s_idx],
+                        .op = .@"continue",
+                        .rows = 1,
+                        .accepted = accepted,
+                    };
+                    ids_in[s_idx] = cur_toks[s_idx];
+                }
+                try lead.step(entries[0..streams], ids_in[0..streams], .window);
+                timing.addRound(m.last_stage_timing, true, streams);
+                for (0..streams) |s_idx| {
+                    cur_toks[s_idx] = eng.last_batch_toks[s_idx];
+                }
+                greedy_tokens[step_i] = cur_toks[0];
+                nan_count += es.copyRowLogitsF32(&m, 0, step_logits[step_i * V ..][0..V]);
+            }
+
             for (0..streams) |s_idx| {
-                cur_toks[s_idx] = eng.last_batch_toks[s_idx];
+                entries[s_idx] = .{ .id = sids[s_idx], .op = .close };
             }
-            greedy_tokens[step_i] = cur_toks[0];
-            nan_count += es.copyRowLogitsF32(&m, 0, step_logits[step_i * V ..][0..V]);
+            try lead.step(entries[0..streams], &.{}, .window);
+            all_sha.update(std.mem.sliceAsBytes(step_logits));
         }
 
-        for (0..streams) |s_idx| {
-            entries[s_idx] = .{ .id = @intCast(s_idx + 1), .op = .close };
+        var digest: [32]u8 = undefined;
+        all_sha.final(&digest);
+        last_sha_hex = std.fmt.bytesToHex(digest, .lower);
+        if (rep == 0) {
+            first_sha_hex = last_sha_hex;
+        } else if (!std.mem.eql(u8, &first_sha_hex, &last_sha_hex)) {
+            repeat_0bit_exact = false;
         }
-        try lead.step(entries[0..streams], &.{}, .window);
-        all_sha.update(std.mem.sliceAsBytes(step_logits));
     }
 
-    var digest: [32]u8 = undefined;
-    all_sha.final(&digest);
-    const sha_hex = std.fmt.bytesToHex(digest, .lower);
+    var soak_failures: usize = 0;
+    var soak_rss_start: f64 = 0.0;
+    var soak_rss_peak: f64 = 0.0;
+    var soak_rss_end: f64 = 0.0;
+    if (soak_requests > 0) {
+        soak_rss_start = es.macRssGib();
+        soak_rss_peak = soak_rss_start;
+        for (0..soak_requests) |req_i| {
+            const p_len: usize = if ((req_i % 3) == 0) @min(prefill, 256) else if ((req_i % 3) == 1) @min(prefill, 64) else prefill;
+            const p = try es.buildDeterministicPrompt(a, c, @max(p_len, 8));
+            defer a.free(p);
+            const sid = next_sid;
+            next_sid += 1;
+            var soak_t = TimingAccum{ .wire_rtt_ms = timing.wire_rtt_ms };
+            var tok = runStreamPrefill(&lead, &eng, sid, p, &soak_t) catch {
+                soak_failures += 1;
+                continue;
+            };
+            const soak_steps: usize = @min(steps, 16);
+            eng.want_logits = true;
+            var ok = true;
+            for (1..soak_steps) |s| {
+                const tok_in = [1]u32{tok};
+                const accepted: u32 = if (s == 1) 0 else 1;
+                lead.step(&.{.{ .id = sid, .op = .@"continue", .rows = 1, .accepted = accepted }}, &tok_in, .window) catch {
+                    soak_failures += 1;
+                    ok = false;
+                    break;
+                };
+                tok = eng.last_tok;
+            }
+            if (ok) {
+                lead.step(&.{.{ .id = sid, .op = .close }}, &.{}, .window) catch {
+                    soak_failures += 1;
+                };
+            }
+            const cur_rss = es.macRssGib();
+            if (cur_rss > soak_rss_peak) soak_rss_peak = cur_rss;
+        }
+        soak_rss_end = es.macRssGib();
+    }
 
     const om = if (oracle_opt) |*od|
         es.scoreAgainstOracle(greedy_tokens, step_logits, V, od)
@@ -371,6 +484,9 @@ pub fn main(init: std.process.Init) !u8 {
         es.OracleMetrics{};
 
     const rss_gib = es.macRssGib();
+    const decode_tok_s = if (timing.decode_ms > 0.0) @as(f64, @floatFromInt(timing.decode_tokens)) * 1000.0 / timing.decode_ms else 0.0;
+    const prefill_tok_s = if (timing.prefill_ms > 0.0) @as(f64, @floatFromInt(timing.prefill_tokens)) * 1000.0 / timing.prefill_ms else 0.0;
+    const soak_drift_mib = @max(0.0, (soak_rss_end - soak_rss_start) * 1024.0);
 
     if (std.fs.path.dirname(out)) |parent| {
         if (parent.len > 0) {
@@ -386,12 +502,29 @@ pub fn main(init: std.process.Init) !u8 {
     try buf.print(a,
         \\{{
         \\  "logits_sha256": "{s}",
+        \\  "first_run_sha256": "{s}",
+        \\  "repeats": {d},
+        \\  "repeat_0bit_exact": {s},
         \\  "loaded_layer_range": [{d}, {d}],
         \\  "streams": {d},
         \\  "steps": {d},
         \\  "prefill": {d},
+        \\  "prefault_gib": {d:.4},
+        \\  "prefault_ms": {d:.2},
         \\  "greedy_tokens": [
-    , .{ sha_hex, m.layer_start, m.layer_end, streams, steps, prefill });
+    , .{
+        last_sha_hex,
+        first_sha_hex,
+        repeats,
+        if (repeat_0bit_exact) "true" else "false",
+        m.layer_start,
+        m.layer_end,
+        streams,
+        steps,
+        prefill,
+        prefault_gib,
+        prefault_ms,
+    });
     for (greedy_tokens, 0..) |t, idx| {
         if (idx > 0) try buf.append(a, ',');
         try buf.print(a, "{d}", .{t});
@@ -404,10 +537,21 @@ pub fn main(init: std.process.Init) !u8 {
         \\  "greedy_splits": {d},
         \\  "nan_count": {d},
         \\  "mac_rss_gib": {d:.4},
+        \\  "decode_tok_s": {d:.4},
+        \\  "prefill_tok_s": {d:.4},
+        \\  "soak_requests": {d},
+        \\  "soak_failures": {d},
+        \\  "soak_rss_drift_mib": {d:.2},
         \\  "timing_ms": {{
         \\    "t_stage0_mac": {d:.4},
         \\    "t_stage1_spark": {d:.4},
-        \\    "t_wire": {d:.4}
+        \\    "t_wire": {d:.4},
+        \\    "prefill_ms": {d:.4},
+        \\    "decode_ms": {d:.4},
+        \\    "decode_mac_ms": {d:.4},
+        \\    "decode_spark_ms": {d:.4},
+        \\    "decode_wire_ms": {d:.4},
+        \\    "wire_rtt_ms": {d:.4}
         \\  }},
         \\  "outputs": [
     , .{
@@ -417,9 +561,20 @@ pub fn main(init: std.process.Init) !u8 {
         om.greedy_splits,
         nan_count,
         rss_gib,
+        decode_tok_s,
+        prefill_tok_s,
+        soak_requests,
+        soak_failures,
+        soak_drift_mib,
         timing.t_stage0_mac,
         timing.t_stage1_spark,
         timing.t_wire,
+        timing.prefill_ms,
+        timing.decode_ms,
+        timing.decode_mac_ms,
+        timing.decode_spark_ms,
+        timing.decode_wire_ms,
+        timing.wire_rtt_ms,
     });
     for (sanity_outputs.items, 0..) |s, idx| {
         if (idx > 0) try buf.append(a, ',');
