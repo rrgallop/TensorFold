@@ -182,6 +182,7 @@ pub const Kernels = struct {
     moe_down_batched: Function,
     moe_ergo_up_mid_m: Function,
     moe_ergo_up_batched: Function,
+    moe_ergo_up_a8_batched: Function,
     moe_gu_a8_batched: Function,
     moe_down_a8_batched: Function,
     x_i8: ?DeviceBuffer = null,
@@ -231,6 +232,7 @@ pub const Kernels = struct {
             .moe_down_batched = try mod.function("tf_tfq6_moe_down_batched"),
             .moe_ergo_up_mid_m = try mod.function("tf_tfq6_moe_ergo_up_relu2_mid_m"),
             .moe_ergo_up_batched = try mod.function("tf_tfq6_moe_ergo_up_relu2_batched"),
+            .moe_ergo_up_a8_batched = try mod.function("tf_tfq6_moe_ergo_up_relu2_a8_batched"),
             .moe_gu_a8_batched = try mod.function("tf_tfq6_moe_gu_swiglu_a8_batched"),
             .moe_down_a8_batched = try mod.function("tf_tfq6_moe_down_a8_batched"),
         };

@@ -339,7 +339,8 @@ test "CUDA TFQ v6: compaction refuses mixed checkpoint flags before EP slicing" 
     const policy = @import("tfq6_flags.zig");
     try policy.validateMoeBackend("moe_L07.tffp6", parsed.metas, true, true, 2);
     try policy.validateMoeBackend("moe_L07.tffp6", parsed.metas, false, false, 2);
-    try std.testing.expectError(error.Tfq6A8MoeUnsupported, policy.validateMoeBackend("moe_L07.tffp6", parsed.metas, true, false, 2));
+    try policy.validateMoeBackend("moe_L07.tffp6", parsed.metas, true, false, 2);
+    try std.testing.expectError(error.Tfq6A8MoeUnsupported, policy.validateMoeBackend("moe_L07.tffp6", parsed.metas, true, false, 1025));
 }
 
 test "CUDA TFQ v6: shared-input load validation accepts uniform A8 and A16" {

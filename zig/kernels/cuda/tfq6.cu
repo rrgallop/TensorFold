@@ -531,6 +531,43 @@ extern "C" __global__ __launch_bounds__(256, 2) void tf_tfq6_moe_gu_swiglu_a8_ba
     }
 }
 
+// Normative A8 INT8 Tensor Core (mma.sync.m16n8k32.s8) batched 2-proj Ergo up_proj + relu2 MoE (TILE_BM=16, 18.5 KiB SMEM).
+extern "C" __global__ __launch_bounds__(256, 2) void tf_tfq6_moe_ergo_up_relu2_a8_batched(
+    const uint32_t* __restrict__ words, const uint16_t* __restrict__ scales,
+    const uint16_t* __restrict__ su_sv, const Tfq6ExpertMeta* __restrict__ metas,
+    const void* __restrict__ x, const Tfq6MoeTile* __restrict__ tiles, const uint32_t* __restrict__ bucket_slots,
+    void* __restrict__ act_out, uint32_t dims, uint32_t inter, uint32_t experts,
+    uint32_t top_k, uint32_t x_stride, uint32_t flags
+) {
+    Tfq6MoeTile tl = tiles[blockIdx.x];
+    if (tl.nb == 0u || tl.expert >= experts) return;
+    uint32_t br = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    __shared__ uint32_t s_slots[TFQ6_MOE_PREFILL_BM];
+    __shared__ Tfq6MoeA8Sm sm;
+    if (tid < tl.nb) s_slots[tid] = bucket_slots[tl.off + tid];
+    __syncthreads();
+
+    Tfq6ExpertMeta em = metas[tl.expert];
+    uint32_t nbc = dims >> 7, in_f32 = flags & 1u, act_f32 = (flags >> 2) & 1u;
+    bool u_su = (em.flags & 4u) != 0u, u_sv = (em.flags & 8u) != 0u;
+    const uint32_t* u_rw = words + em.up_word_off + static_cast<uint64_t>(br) * nbc * (256ull * em.up_rate_x2);
+    const uint16_t* u_sc = scales + em.up_sc_off + static_cast<uint64_t>(br) * nbc;
+    tfq6m_proj_a8_mma<true>(u_rw, u_sc, su_sv, em.up_su_off, u_su, x, x_stride, dims, in_f32, s_slots, top_k, nbc, em.up_rate_x2, tl.nb, sm, sm.y, warp, lane);
+    __syncthreads();
+
+    uint32_t col = br * 128u + lane * 4u;
+    for (uint32_t rl = warp; rl < tl.nb; rl += 8u) {
+        float4 vu = *reinterpret_cast<const float4*>(sm.y[rl] + lane * 4u);
+        tfq6_fwht128_simd4(vu, lane);
+        vu = tfq6_mul_su(vu, su_sv, em.up_sv_off, col, u_sv);
+        float4 va = make_float4(
+            tfq6_relu2_bf16_f32(vu.x), tfq6_relu2_bf16_f32(vu.y),
+            tfq6_relu2_bf16_f32(vu.z), tfq6_relu2_bf16_f32(vu.w)
+        );
+        tfq6_store4_y(act_out, static_cast<uint64_t>(s_slots[rl]) * inter, col, inter, va, act_f32);
+    }
+}
+
 // Normative A8 INT8 Tensor Core (mma.sync.m16n8k32.s8) batched down_proj MoE (TILE_BM=16, 10.4 KiB SMEM).
 extern "C" __global__ __launch_bounds__(256, 2) void tf_tfq6_moe_down_a8_batched(
     const uint32_t* __restrict__ words, const uint16_t* __restrict__ scales,

@@ -202,14 +202,14 @@ pub fn launchMoeErgo(
     out_f32: bool,
     norm_w_bf16: bool,
 ) !void {
-    if (l.prefers_a8) return error.Tfq6A8MoeUnsupported;
     if (rows == 0 or top_k == 0 or l.has_gate or l.dims == 0 or l.inter == 0 or (l.dims % 128) != 0 or (l.inter % 128) != 0 or l.dims > 8192 or x_stride < l.dims or pick_stride < top_k or weight_stride < top_k or out_stride < l.dims) {
         return error.InvalidTfq6Geometry;
     }
     const act = k.moe_act orelse return error.Tfq6ScratchNotReserved;
     const split_cap = ergoSplitScratchCapRows(try std.math.mul(usize, k.moe_act_floats, 4), l.dims, l.inter, top_k);
     if (split_cap == 0) return error.Tfq6ScratchNotReserved;
-    const can_batch = rows >= 2 and l.experts <= max_batch_experts and k.moe_batch != null and k.moe_batch_slots >= top_k;
+    const can_batch = (l.prefers_a8 or rows >= 2) and l.experts <= max_batch_experts and k.moe_batch != null and k.moe_batch_slots >= top_k;
+    if (l.prefers_a8 and !can_batch) return error.Tfq6ScratchNotReserved;
     const step_cap: usize = if (can_batch) @min(split_cap, k.moe_batch_slots / top_k) else split_cap;
     // x moves four elements at a time from each chunk's base; the finalize pass stores out one element at a time
     if (rows > step_cap and x_stride % 4 != 0) return error.Tfq6UnalignedChunkStride;
@@ -228,13 +228,14 @@ pub fn launchMoeErgo(
         const w_off = weights + done * @as(usize, weight_stride) * 4;
         const out_off = out + done * @as(usize, out_stride) * out_elem;
         const ey_ptr = act.ptr + std.mem.alignForward(usize, take * @as(usize, top_k) * l.inter * 2, 256);
-        if (can_batch and take >= 2) {
+        if (can_batch and (l.prefers_a8 or take >= 2)) {
             const batch_buf = k.moe_batch.?;
-            const tile_bm = pickTileBm(take, top_k, l.experts);
+            const run_a8 = l.prefers_a8;
+            const tile_bm: u32 = if (run_a8) tile_bm_prefill else pickTileBm(take, top_k, l.experts);
             const mt = try maxTiles(@intCast(take), top_k, l.experts, tile_bm);
             try launchBucketTokens(k, stream, p_off, batch_buf.ptr, batch_buf.ptr + tiles_off, @intCast(take), top_k, pick_stride, l.experts, tile_bm, mt);
-            const up_fn = if (tile_bm == tile_bm_mid) k.moe_ergo_up_mid_m else k.moe_ergo_up_batched;
-            const dn_fn = if (tile_bm == tile_bm_mid) k.moe_down_mid_m else k.moe_down_batched;
+            const up_fn = if (run_a8) k.moe_ergo_up_a8_batched else if (tile_bm == tile_bm_mid) k.moe_ergo_up_mid_m else k.moe_ergo_up_batched;
+            const dn_fn = if (run_a8) k.moe_down_a8_batched else if (tile_bm == tile_bm_mid) k.moe_down_mid_m else k.moe_down_batched;
             {
                 var a: launch_.Args = .{};
                 a.add(l.words);

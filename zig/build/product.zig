@@ -162,6 +162,7 @@ fn cudaProduct(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     _ = ids_files.addCopyFile(b.path("zig/src/families/nemotron/draft_ids.txt"), "draft_ids.txt");
     const draft_ids = b.createModule(.{ .root_source_file = ids_files.add("draft_ids.zig", "pub const text = @embedFile(\"draft_ids.txt\");\n") });
     const mods = cuda_build.family(b, target, optimize, rt, draft_ids);
+    @import("ergo_stage1.zig").targets(b, target, optimize, rt, mods.core, mods.qwen35.import_table.get("stage").?, null);
     const exe = cuda_build.nativeServer(b, target, optimize, rt, mods.core, mods.lanes, mods.nemotron, mods.heat, mods.qwen35, mods.qwen_vision, mods.tokenizer, mods.living, build_options, false, null);
     if (prebuilt != null) exe.step.dependOn(&check.step);
     return exe;

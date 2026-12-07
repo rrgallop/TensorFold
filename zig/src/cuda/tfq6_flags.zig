@@ -44,9 +44,10 @@ pub fn uniformProjections(group: anytype) !bool {
 }
 
 pub fn validateMoeBackend(layer: []const u8, metas: []align(1) const tfq6.Tfp6TensorMeta, a8: bool, has_gate: bool, experts: u32) !void {
+    _ = has_gate;
     if (!a8) return;
-    if (!has_gate or experts > 1024) {
-        std.debug.print("TFQ unsupported A8 group {s}: tensor {s}, gated={}, experts={d}\n", .{ layer, metas[0].nameSlice(), has_gate, experts });
+    if (experts > 1024) {
+        std.debug.print("TFQ unsupported A8 group {s}: tensor {s}, experts={d}\n", .{ layer, metas[0].nameSlice(), experts });
         return error.Tfq6A8MoeUnsupported;
     }
 }

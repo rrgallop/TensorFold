@@ -6,6 +6,7 @@ const launch_ = @import("launch.zig");
 const stream_ = @import("stream.zig");
 const kernels = @import("kernels.zig");
 const tfq5 = @import("tfq5.zig");
+const tfq6 = @import("tfq6.zig");
 pub const kernel_src = @import("ergo_kernels.zig");
 
 const Driver = driver.Driver;
@@ -343,6 +344,67 @@ pub const ErgoKernels = struct {
             break :blk picks_local;
         } else picks_global;
         try tfq5_k.moeErgo(
+            stream,
+            l,
+            x,
+            x_stride,
+            expert_norm_w,
+            picks_for_moe,
+            cfg.top_k,
+            weights,
+            cfg.top_k,
+            out,
+            out_stride,
+            rows,
+            cfg.top_k,
+            cfg.rms_norm_eps,
+            in_f32,
+            out_f32,
+            norm_w_bf16,
+        );
+    }
+
+    /// Runs the complete Ergo 2-projection TFQ v6 routed MoE layer (router -> optional EP remap -> TFQ6 up_relu2 + down + expert RMSNorm weighted sum).
+    pub fn moeLayerTfq6(
+        self: *const ErgoKernels,
+        tfq6_k: *const tfq6.Kernels,
+        stream: Stream,
+        l: tfq6.MoeLayer,
+        x: u64,
+        x_stride: usize,
+        router_logits: u64,
+        router_bias: u64,
+        expert_norm_w: u64,
+        picks_global: u64,
+        picks_local: u64,
+        weights: u64,
+        out: u64,
+        out_stride: u32,
+        rows: u32,
+        cfg: ErgoConfig,
+        in_f32: bool,
+        out_f32: bool,
+        norm_w_bf16: bool,
+    ) !void {
+        if (l.has_gate) return error.InvalidErgoConfig;
+        try self.sigmoidTopkRouter(
+            stream,
+            router_logits,
+            router_bias,
+            picks_global,
+            weights,
+            rows,
+            cfg.num_experts,
+            cfg.top_k,
+            cfg.num_experts,
+            cfg.top_k,
+            cfg.routed_scaling_factor,
+        );
+        const picks_for_moe: u64 = if (l.total_experts > l.experts and l.experts > 0) blk: {
+            try tfq6_k.remapOwnPicks(stream, picks_global, picks_local, rows * cfg.top_k, l.first_expert, l.experts);
+            break :blk picks_local;
+        } else picks_global;
+        try tfq6_k.moeErgo(
             stream,
             l,
             x,
