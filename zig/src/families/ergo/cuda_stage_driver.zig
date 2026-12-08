@@ -41,6 +41,41 @@ pub const Stage1Engine = struct {
     io_buf: []u8,
     tp_ctrl_dev: ?cuda.DeviceBuffer = null,
     next_slot_idx: u32 = 0,
+    decode_1s_rounds: u64 = 0,
+    decode_1s_ns: u64 = 0,
+    decode_2s_rounds: u64 = 0,
+    decode_2s_ns: u64 = 0,
+    decode_4s_rounds: u64 = 0,
+    decode_4s_ns: u64 = 0,
+
+    pub fn resetTimingStats(self: *Stage1Engine) void {
+        self.decode_1s_rounds = 0;
+        self.decode_1s_ns = 0;
+        self.decode_2s_rounds = 0;
+        self.decode_2s_ns = 0;
+        self.decode_4s_rounds = 0;
+        self.decode_4s_ns = 0;
+        self.eng.resetNcclStats();
+    }
+
+    pub fn logTimingStats(self: *const Stage1Engine, active_fl: u32, end_l: u32) void {
+        if (self.eng.tp_rank != 0) return;
+        const ms1 = if (self.decode_1s_rounds > 0) @as(f64, @floatFromInt(self.decode_1s_ns)) / (@as(f64, @floatFromInt(self.decode_1s_rounds)) * 1e6) else 0.0;
+        const ms2 = if (self.decode_2s_rounds > 0) @as(f64, @floatFromInt(self.decode_2s_ns)) / (@as(f64, @floatFromInt(self.decode_2s_rounds)) * 1e6) else 0.0;
+        const ms4 = if (self.decode_4s_rounds > 0) @as(f64, @floatFromInt(self.decode_4s_ns)) / (@as(f64, @floatFromInt(self.decode_4s_rounds)) * 1e6) else 0.0;
+        const nccl_ms = self.eng.avgNcclMsPerTok();
+        std.log.info("stage1_gpu_timing split={d}..{d} 1s_n={d} 1s_ms={d:.3} nccl_ms={d:.3} 2s_n={d} 2s_ms={d:.3} 4s_n={d} 4s_ms={d:.3}", .{
+            active_fl,
+            end_l,
+            self.decode_1s_rounds,
+            ms1,
+            nccl_ms,
+            self.decode_2s_rounds,
+            ms2,
+            self.decode_4s_rounds,
+            ms4,
+        });
+    }
 
     pub fn init(gpa: std.mem.Allocator, eng: *s1.Engine) !Stage1Engine {
         const buf_bytes: usize = @as(usize, s1.max_rows) * eng.cfg.hidden_size * 4;
@@ -72,6 +107,13 @@ pub const Stage1Engine = struct {
         try self.eng.stream.synchronize();
     }
 
+    pub fn broadcastCtrlAsync(self: *Stage1Engine, ctrl: *const TpControl) !void {
+        const g = &(self.eng.tp_group orelse return);
+        const dev = self.tp_ctrl_dev orelse return error.InvalidTpConfig;
+        try dev.upload(0, std.mem.asBytes(ctrl));
+        try g.lib.check(g.lib.api.ncclBroadcast(dev.ptr, dev.ptr, @sizeOf(TpControl), .u8, 0, g.comm, self.eng.stream.handle), "ncclBroadcast ctrl");
+    }
+
     pub fn recvCtrl(self: *Stage1Engine, ctrl: *TpControl) !void {
         const g = &(self.eng.tp_group orelse return error.InvalidTpConfig);
         const dev = self.tp_ctrl_dev orelse return error.InvalidTpConfig;
@@ -87,6 +129,7 @@ pub const Stage1Engine = struct {
             .op = @intFromEnum(TpControl.Op.configure),
             .n_parts = parallel,
             .context = context,
+            .slot_idx = self.eng.active_first_layer,
         };
         try self.broadcastCtrl(&ctrl);
     }
@@ -167,6 +210,10 @@ pub const Binding = struct {
     }
 
     pub fn rollback(e: *Engine, c: *Cache, accepted: u32) !void {
+        if (c.inner.has_last and accepted == c.inner.last_rows) {
+            c.inner.has_last = false;
+            return;
+        }
         if (e.eng.tp_world > 1 and e.eng.tp_rank == 0) {
             const ctrl: TpControl = .{
                 .op = @intFromEnum(TpControl.Op.rollback),
@@ -219,10 +266,11 @@ pub const Binding = struct {
 
         try h.take(h.ctx, total_rows, buf);
 
+        const t0 = stage.net.nowNs();
         try e.eng.makeCurrent();
         try e.eng.res_f32.upload(0, buf);
         if (e.eng.tp_world > 1 and e.eng.tp_rank == 0) {
-            try e.broadcastCtrl(&ctrl);
+            try e.broadcastCtrlAsync(&ctrl);
             const g = &(e.eng.tp_group.?);
             try g.lib.check(
                 g.lib.api.ncclBroadcast(e.eng.res_f32.ptr, e.eng.res_f32.ptr, elems, .f32, 0, g.comm, e.eng.stream.handle),
@@ -233,6 +281,19 @@ pub const Binding = struct {
         try e.eng.stream.synchronize();
         if (e.eng.tp_group) |*g| try g.check();
         try e.eng.res_f32.download(0, buf);
+        const dt = stage.net.nowNs() - t0;
+        if (mode == .window) {
+            if (total_rows == 1) {
+                e.decode_1s_rounds += 1;
+                e.decode_1s_ns += dt;
+            } else if (total_rows == 2) {
+                e.decode_2s_rounds += 1;
+                e.decode_2s_ns += dt;
+            } else if (total_rows == 4) {
+                e.decode_4s_rounds += 1;
+                e.decode_4s_ns += dt;
+            }
+        }
 
         try h.give(h.ctx, total_rows, buf);
     }
@@ -281,6 +342,9 @@ pub fn serveTpWorker(gpa: std.mem.Allocator, se: *Stage1Engine, initial_parallel
         switch (@as(TpControl.Op, @enumFromInt(ctrl.op))) {
             .stop => return,
             .configure => {
+                if (ctrl.slot_idx >= se.eng.first_layer and ctrl.slot_idx < se.eng.end_layer) {
+                    try se.eng.setActiveFirstLayer(ctrl.slot_idx);
+                }
                 try rebuildCaches(gpa, se.eng, &caches, &cur_parallel, ctrl.n_parts, ctrl.context);
             },
             .reset => {

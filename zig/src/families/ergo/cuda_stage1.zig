@@ -3,10 +3,12 @@ const std = @import("std");
 const builtin = @import("builtin");
 const cuda = @import("cuda");
 const core = @import("core");
+const roce_multi = @import("roce_multi.zig");
 
 const Driver = cuda.Driver;
 const Context = cuda.Context;
 const Stream = cuda.Stream;
+const Event = cuda.Event;
 const DeviceBuffer = cuda.DeviceBuffer;
 const ErgoConfig = cuda.ergo.ErgoConfig;
 const ErgoKernels = cuda.ergo.ErgoKernels;
@@ -32,6 +34,21 @@ pub const OpenOptions = struct {
     nccl_id: ?cuda.nccl.UniqueId = null,
 };
 
+pub const DenseWeight = struct {
+    data: DeviceBuffer,
+    row_sc: ?DeviceBuffer = null,
+
+    pub fn fromBf16(b: DeviceBuffer) DenseWeight {
+        return .{ .data = b, .row_sc = null };
+    }
+
+    pub fn deinit(self: *DenseWeight) void {
+        self.data.free();
+        if (self.row_sc) |*s| s.free();
+        self.* = undefined;
+    }
+};
+
 pub const LayerWeights = struct {
     layer_idx: u32,
     is_local: bool,
@@ -39,15 +56,15 @@ pub const LayerWeights = struct {
     attn_norm_w: DeviceBuffer,
     q_norm_w: DeviceBuffer,
     k_norm_w: DeviceBuffer,
-    wqkv: DeviceBuffer,
-    wo: DeviceBuffer,
+    wqkv: DenseWeight,
+    wo: DenseWeight,
     post_attn_norm_w: DeviceBuffer,
     post_attn_scale: DeviceBuffer,
     ffn_norm_w: DeviceBuffer,
     gate_kernel: DeviceBuffer,
     router_bias: DeviceBuffer,
-    shared_up: DeviceBuffer,
-    shared_down: DeviceBuffer,
+    shared_up: DenseWeight,
+    shared_down: DenseWeight,
     shared_norm_w: DeviceBuffer,
     expert_norm_w: DeviceBuffer,
     post_ffn_norm_w: DeviceBuffer,
@@ -58,15 +75,15 @@ pub const LayerWeights = struct {
         self.attn_norm_w.free();
         self.q_norm_w.free();
         self.k_norm_w.free();
-        self.wqkv.free();
-        self.wo.free();
+        self.wqkv.deinit();
+        self.wo.deinit();
         self.post_attn_norm_w.free();
         self.post_attn_scale.free();
         self.ffn_norm_w.free();
         self.gate_kernel.free();
         self.router_bias.free();
-        self.shared_up.free();
-        self.shared_down.free();
+        self.shared_up.deinit();
+        self.shared_down.deinit();
         self.shared_norm_w.free();
         self.expert_norm_w.free();
         self.post_ffn_norm_w.free();
@@ -159,6 +176,7 @@ pub const Engine = struct {
     cfg: ErgoConfig,
     first_layer: u32,
     end_layer: u32,
+    active_first_layer: u32 = 0,
     tp_world: u32,
     tp_rank: u32,
     q_heads_local: u32,
@@ -171,6 +189,14 @@ pub const Engine = struct {
     driver: Driver,
     ctx: Context,
     stream: Stream,
+    shared_stream: Stream,
+    ev_ffn_ready: Event,
+    ev_shared_done: Event,
+    nccl_ev_start: []Event,
+    nccl_ev_end: []Event,
+    nccl_sample_count: u64 = 0,
+    nccl_sample_ms_sum: f64 = 0.0,
+    decode_1s_seen: u64 = 0,
     ergo_k: ErgoKernels,
     tfq6_k: Tfq6Kernels,
     norms_k: Norms,
@@ -206,6 +232,21 @@ pub const Engine = struct {
     sh_dn_bf16: DeviceBuffer,
     pos_dev: DeviceBuffer,
     attn_scratch: DeviceBuffer,
+    w_dequant_bf16: ?DeviceBuffer = null,
+    use_w8_dense: bool = false,
+    profile_enabled: bool = false,
+    prof_calls: u64 = 0,
+    prof_wqkv_ns: u64 = 0,
+    prof_attn_ns: u64 = 0,
+    prof_wo_ns: u64 = 0,
+    prof_nccl1_ns: u64 = 0,
+    prof_res1_ns: u64 = 0,
+    prof_router_ns: u64 = 0,
+    prof_moe_ns: u64 = 0,
+    prof_shared_ns: u64 = 0,
+    prof_nccl2_ns: u64 = 0,
+    prof_res2_ns: u64 = 0,
+    prof_sum_ns: u64 = 0,
 
     pub fn open(gpa: std.mem.Allocator, io: std.Io, opts: OpenOptions) !*Engine {
         if (opts.tp_world == 0 or opts.tp_rank >= opts.tp_world) return error.InvalidTpConfig;
@@ -216,6 +257,7 @@ pub const Engine = struct {
         self.gpa = gpa;
         self.first_layer = opts.first_layer;
         self.end_layer = opts.end_layer;
+        self.active_first_layer = opts.first_layer;
         self.tp_world = opts.tp_world;
         self.tp_rank = opts.tp_rank;
         self.plans = .empty;
@@ -225,6 +267,19 @@ pub const Engine = struct {
         self.tp_partial_f32 = null;
         self.tp_gathered_f32 = null;
         self.tp_ffn_bf16 = null;
+        self.profile_enabled = (std.c.getenv("TF_STAGE1_PROFILE") != null);
+        self.prof_calls = 0;
+        self.prof_wqkv_ns = 0;
+        self.prof_attn_ns = 0;
+        self.prof_wo_ns = 0;
+        self.prof_nccl1_ns = 0;
+        self.prof_res1_ns = 0;
+        self.prof_router_ns = 0;
+        self.prof_moe_ns = 0;
+        self.prof_shared_ns = 0;
+        self.prof_nccl2_ns = 0;
+        self.prof_res2_ns = 0;
+        self.prof_sum_ns = 0;
 
         self.driver = try Driver.open();
         errdefer self.driver.close();
@@ -232,6 +287,31 @@ pub const Engine = struct {
         errdefer self.ctx.deinit();
         self.stream = try Stream.init(&self.driver, true);
         errdefer self.stream.deinit();
+        self.shared_stream = try Stream.init(&self.driver, true);
+        errdefer self.shared_stream.deinit();
+        self.ev_ffn_ready = try Event.init(&self.driver, false);
+        errdefer self.ev_ffn_ready.deinit();
+        self.ev_shared_done = try Event.init(&self.driver, false);
+        errdefer self.ev_shared_done.deinit();
+        const max_coll_ev: usize = @as(usize, opts.end_layer - opts.first_layer) * 2;
+        self.nccl_ev_start = try gpa.alloc(Event, max_coll_ev);
+        errdefer gpa.free(self.nccl_ev_start);
+        self.nccl_ev_end = try gpa.alloc(Event, max_coll_ev);
+        errdefer gpa.free(self.nccl_ev_end);
+        var ev_made: usize = 0;
+        errdefer for (0..ev_made) |k| {
+            self.nccl_ev_start[k].deinit();
+            self.nccl_ev_end[k].deinit();
+        };
+        for (0..max_coll_ev) |k| {
+            self.nccl_ev_start[k] = try Event.init(&self.driver, true);
+            errdefer self.nccl_ev_start[k].deinit();
+            self.nccl_ev_end[k] = try Event.init(&self.driver, true);
+            ev_made += 1;
+        }
+        self.nccl_sample_count = 0;
+        self.nccl_sample_ms_sum = 0.0;
+        self.decode_1s_seen = 0;
 
         if (opts.tp_world > 1) {
             self.tp_group = if (opts.nccl_id) |id|
@@ -359,6 +439,18 @@ pub const Engine = struct {
         self.attn_scratch = try DeviceBuffer.alloc(&self.driver, @max(max_attn_scratch, 256));
         errdefer self.attn_scratch.free();
 
+        self.use_w8_dense = (cfg.hidden_size >= 4096) and ((cfg.hidden_size % 256) == 0) and (std.c.getenv("TF_ERGO_STAGE1_BF16") == null);
+        self.w_dequant_bf16 = null;
+        if (self.use_w8_dense) {
+            const max_n: usize = @max(@as(usize, qkv_out_local), @max(@as(usize, cfg.hidden_size), @as(usize, shared_inter_local)));
+            const max_k: usize = @max(@as(usize, cfg.hidden_size), @max(@as(usize, q_heads_local * cfg.head_dim), @as(usize, shared_inter_local)));
+            self.w_dequant_bf16 = try DeviceBuffer.alloc(&self.driver, max_n * max_k * 2);
+            if (opts.tp_rank == 0) {
+                std.log.info("ergo-stage1 on-load W8 dense backbone active (wqkv/wo/shared)", .{});
+            }
+        }
+        errdefer if (self.w_dequant_bf16) |*b| b.free();
+
         self.layers = if (distribute_from_root)
             try loadLayerRangeDistributed(self, io, opts.model_dir)
         else
@@ -366,6 +458,10 @@ pub const Engine = struct {
         errdefer {
             for (self.layers) |*l| l.deinit();
             gpa.free(self.layers);
+        }
+
+        if (self.tp_group) |*g| {
+            try roce_multi.open(gpa, io, &self.driver, g);
         }
 
         return self;
@@ -378,6 +474,7 @@ pub const Engine = struct {
         self.plans.deinit(self.gpa);
         for (self.layers) |*l| l.deinit();
         self.gpa.free(self.layers);
+        if (self.w_dequant_bf16) |*b| b.free();
         self.attn_scratch.free();
         self.pos_dev.free();
         self.sh_dn_bf16.free();
@@ -407,6 +504,13 @@ pub const Engine = struct {
         self.norms_k.unload();
         self.tfq6_k.unload();
         self.ergo_k.unload();
+        for (self.nccl_ev_start) |*ev| ev.deinit();
+        for (self.nccl_ev_end) |*ev| ev.deinit();
+        self.gpa.free(self.nccl_ev_start);
+        self.gpa.free(self.nccl_ev_end);
+        self.ev_shared_done.deinit();
+        self.ev_ffn_ready.deinit();
+        self.shared_stream.deinit();
         self.stream.deinit();
         self.ctx.deinit();
         self.driver.close();
@@ -437,18 +541,114 @@ pub const Engine = struct {
         return gop.value_ptr;
     }
 
+    pub fn setActiveFirstLayer(self: *Engine, fl: u32) !void {
+        if (fl < self.first_layer or fl >= self.end_layer) return error.InvalidLayerRange;
+        self.active_first_layer = fl;
+    }
+
+    fn quantizeDenseWeight(self: *const Engine, bf16_buf: *DeviceBuffer, n: u32, k: u32) !DenseWeight {
+        if (!self.use_w8_dense or (k % 256) != 0) {
+            return DenseWeight.fromBf16(bf16_buf.*);
+        }
+        var w_i8 = try DeviceBuffer.alloc(&self.driver, @as(usize, n) * k);
+        errdefer w_i8.free();
+        var row_sc = try DeviceBuffer.alloc(&self.driver, @as(usize, n) * 4);
+        errdefer row_sc.free();
+        try self.ergo_k.quantBf16ToW8(self.stream, bf16_buf.ptr, w_i8.ptr, row_sc.ptr, n, k);
+        try self.stream.synchronize();
+        bf16_buf.free();
+        return .{ .data = w_i8, .row_sc = row_sc };
+    }
+
+    fn runDenseOn(self: *Engine, s: Stream, x: u64, w: DenseWeight, d: u64, m: u32, n: u32, k: u32, out_f32: bool, relu2: bool) !void {
+        if (w.row_sc) |sc| {
+            if (m >= 1 and m <= 4 and (k % 256) == 0) {
+                try self.ergo_k.w8Gemv(s, x, w.data.ptr, sc.ptr, d, m, n, k, out_f32, relu2);
+                return;
+            }
+            const dq = self.w_dequant_bf16 orelse return error.InvalidErgoConfig;
+            try self.ergo_k.dequantW8ToBf16(s, w.data.ptr, sc.ptr, dq.ptr, n, k);
+            const plan = try self.getLinear(m, n, k, out_f32);
+            try plan.run(x, dq.ptr, d, self.lt_workspace.ptr, self.lt_workspace.len, s.handle);
+            if (relu2) {
+                try self.ergo_k.relu2Bf16(s, d, d, @as(u64, m) * n);
+            }
+            return;
+        }
+        if (m >= 1 and m <= 4 and (k % 256) == 0 and std.c.getenv("TF_ERGO_DISABLE_GEMV") == null) {
+            try self.ergo_k.bf16Gemv(s, x, w.data.ptr, d, m, n, k, out_f32, relu2);
+            return;
+        }
+        const plan = try self.getLinear(m, n, k, out_f32);
+        try plan.run(x, w.data.ptr, d, self.lt_workspace.ptr, self.lt_workspace.len, s.handle);
+        if (relu2) {
+            try self.ergo_k.relu2Bf16(s, d, d, @as(u64, m) * n);
+        }
+    }
+
+    fn runDense(self: *Engine, x: u64, w: DenseWeight, d: u64, m: u32, n: u32, k: u32, out_f32: bool, relu2: bool) !void {
+        return self.runDenseOn(self.stream, x, w, d, m, n, k, out_f32, relu2);
+    }
+
     fn runLinear(self: *Engine, x: u64, w: u64, d: u64, m: u32, n: u32, k: u32, out_f32: bool) !void {
+        if (m >= 1 and m <= 4 and (k % 256) == 0 and std.c.getenv("TF_ERGO_DISABLE_GEMV") == null) {
+            try self.ergo_k.bf16Gemv(self.stream, x, w, d, m, n, k, out_f32, false);
+            return;
+        }
         const plan = try self.getLinear(m, n, k, out_f32);
         try plan.run(x, w, d, self.lt_workspace.ptr, self.lt_workspace.len, self.stream.handle);
     }
 
-    fn tpReduceF32ToBf16(self: *Engine, partial_f32: u64, out_bf16: u64, rows: u32) !void {
+    fn runLinearRelu2(self: *Engine, x: u64, w: u64, d: u64, m: u32, n: u32, k: u32) !void {
+        if (m >= 1 and m <= 4 and (k % 256) == 0 and std.c.getenv("TF_ERGO_DISABLE_GEMV") == null) {
+            try self.ergo_k.bf16Gemv(self.stream, x, w, d, m, n, k, false, true);
+            return;
+        }
+        try self.runLinear(x, w, d, m, n, k, false);
+        try self.ergo_k.relu2Bf16(self.stream, d, d, @as(u64, m) * n);
+    }
+
+    fn monoNs() u64 {
+        var ts: std.c.timespec = undefined;
+        _ = std.c.clock_gettime(.MONOTONIC, &ts);
+        return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+    }
+
+    fn profSync(self: *Engine, t_prev: *u64, acc: *u64) !void {
+        if (!self.profile_enabled) return;
+        try self.stream.synchronize();
+        const now = monoNs();
+        acc.* += now - t_prev.*;
+        t_prev.* = now;
+    }
+
+    pub fn resetNcclStats(self: *Engine) void {
+        self.nccl_sample_count = 0;
+        self.nccl_sample_ms_sum = 0.0;
+        self.decode_1s_seen = 0;
+    }
+
+    pub fn avgNcclMsPerTok(self: *const Engine) f64 {
+        return if (self.nccl_sample_count > 0)
+            self.nccl_sample_ms_sum / @as(f64, @floatFromInt(self.nccl_sample_count))
+        else
+            0.0;
+    }
+
+    fn tpReduceF32ToBf16(self: *Engine, partial_f32: u64, out_bf16: u64, rows: u32, nccl_acc: *u64, ev_idx: ?usize) !void {
         const g = &(self.tp_group orelse return error.InvalidTpConfig);
         const gathered = self.tp_gathered_f32 orelse return error.InvalidTpConfig;
         const fn_sum = self.glm_rank_sum orelse return error.InvalidTpConfig;
         const elems: usize = @as(usize, rows) * self.cfg.hidden_size;
         const bytes: usize = elems * 4;
+        var t0: u64 = if (self.profile_enabled) blk: {
+            try self.stream.synchronize();
+            break :blk monoNs();
+        } else 0;
+        if (ev_idx) |idx| try self.nccl_ev_start[idx].record(self.stream);
         try g.allGather(self.stream, partial_f32, gathered.ptr, bytes);
+        if (ev_idx) |idx| try self.nccl_ev_end[idx].record(self.stream);
+        try self.profSync(&t0, nccl_acc);
         var a: cuda.Args = .{};
         a.add(gathered.ptr);
         a.add(gathered.ptr + bytes);
@@ -459,6 +659,7 @@ pub const Engine = struct {
         a.add(@as(i32, 0));
         const blocks_y: u32 = (self.cfg.hidden_size + 1023) / 1024;
         try cuda.launch.launch(fn_sum, .{ .grid = .{ .x = rows, .y = blocks_y }, .block = .{ .x = 128 } }, self.stream, &a);
+        try self.profSync(&t0, &self.prof_sum_ns);
     }
 
     /// Runs layers `[first_layer..end_layer)` on FP32 residual rows in host memory and writes FP32 output rows.
@@ -504,14 +705,22 @@ pub const Engine = struct {
             }
             row_off += p.rows;
         }
-        try self.pos_dev.upload(0, std.mem.sliceAsBytes(pos_host[0..total_rows]));
+        try self.pos_dev.uploadAsync(0, std.mem.sliceAsBytes(pos_host[0..total_rows]), self.stream.handle);
 
-        // Entry pre-attention RMSNorm for first_layer (subsequent layers fuse into previous layer's residualNorm).
+        const active_off: usize = self.active_first_layer - self.first_layer;
+        const active_layers = self.layers[active_off..];
+        const sample_nccl: bool = is_tp and is_window and total_rows == 1 and self.tp_rank == 0 and !self.profile_enabled and blk: {
+            self.decode_1s_seen += 1;
+            break :blk (self.decode_1s_seen >= 16) and ((self.decode_1s_seen & 15) == 0);
+        };
+        const use_conc_shared: bool = (total_rows <= 4) and ((H % 256) == 0) and !self.profile_enabled and (std.c.getenv("TF_ERGO_SERIAL_SHARED") == null);
+
+        // Entry pre-attention RMSNorm for active_first_layer (subsequent layers fuse into previous layer's residualNorm).
         try self.norms_k.rms(
             self.stream,
             self.res_f32.ptr,
             .f32,
-            self.layers[0].attn_norm_w.ptr,
+            active_layers[0].attn_norm_w.ptr,
             self.x_bf16.ptr,
             .bf16,
             total_rows,
@@ -519,9 +728,17 @@ pub const Engine = struct {
             eps,
         );
 
-        for (self.layers, 0..) |*l, li| {
+        var pt: u64 = if (self.profile_enabled) blk: {
+            try self.stream.synchronize();
+            break :blk monoNs();
+        } else 0;
+        const prof_this = self.profile_enabled and is_window;
+
+        for (active_layers, 0..) |*l, rel_i| {
+            const li = active_off + rel_i;
             // 1. QKV projection
-            try self.runLinear(self.x_bf16.ptr, l.wqkv.ptr, self.qkv_bf16.ptr, total_rows, self.qkv_out_local, H, false);
+            try self.runDense(self.x_bf16.ptr, l.wqkv, self.qkv_bf16.ptr, total_rows, self.qkv_out_local, H, false, false);
+            if (prof_this) try self.profSync(&pt, &self.prof_wqkv_ns);
 
             // 2. QK-Norm + Interleaved RoPE (local) or NoPE + qk_scale (global)
             const q_ptr = self.qkv_bf16.ptr;
@@ -606,15 +823,19 @@ pub const Engine = struct {
                 }
                 part_row += n;
             }
+            if (prof_this) try self.profSync(&pt, &self.prof_attn_ns);
 
             // 4. Attention output projection wo (+ TP rank-order reduce if tp > 1)
             const attn_in_dim = self.q_heads_local * hd;
             if (is_tp) {
                 const part_ptr = self.tp_partial_f32.?.ptr;
-                try self.runLinear(self.attn_ctx.ptr, l.wo.ptr, part_ptr, total_rows, H, attn_in_dim, true);
-                try self.tpReduceF32ToBf16(part_ptr, self.attn_out_bf16.ptr, total_rows);
+                try self.runDense(self.attn_ctx.ptr, l.wo, part_ptr, total_rows, H, attn_in_dim, true, false);
+                if (prof_this) try self.profSync(&pt, &self.prof_wo_ns);
+                try self.tpReduceF32ToBf16(part_ptr, self.attn_out_bf16.ptr, total_rows, &self.prof_nccl1_ns, if (sample_nccl) rel_i * 2 else null);
+                if (prof_this) pt = monoNs();
             } else {
-                try self.runLinear(self.attn_ctx.ptr, l.wo.ptr, self.attn_out_bf16.ptr, total_rows, H, attn_in_dim, false);
+                try self.runDense(self.attn_ctx.ptr, l.wo, self.attn_out_bf16.ptr, total_rows, H, attn_in_dim, false, false);
+                if (prof_this) try self.profSync(&pt, &self.prof_wo_ns);
             }
 
             // 5. Sublayer boundary 1: post_attention_norm + spherical residual + ffn_norm
@@ -632,18 +853,30 @@ pub const Engine = struct {
                 .post_w_bf16 = false,
                 .next_w_bf16 = false,
             });
+            if (prof_this) try self.profSync(&pt, &self.prof_res1_ns);
 
             // 6 & 7. Router + TFQ6 routed experts + Shared expert (single fused collective #2 for TP > 1)
-            try self.runLinear(self.ffn_in_bf16.ptr, l.gate_kernel.ptr, self.router_logits_f32.ptr, total_rows, E, H, true);
             const has_next = (li + 1 < self.layers.len);
+            var moe_l = l.moe.layer;
+            // Use solo M=1 / mid-M TFQ6 decode kernels for small batches (M <= 4); keep A8 Tensor Core TILE_BM=16 for prefill.
+            if (total_rows <= 4) moe_l.prefers_a8 = false;
             if (is_tp) {
                 const moe_part_ptr = self.tp_partial_f32.?.ptr;
                 const sh_part_ptr = moe_part_ptr + @as(u64, total_rows) * H * 4;
                 const ffn_red_ptr = self.tp_ffn_bf16.?.ptr;
+                if (use_conc_shared) {
+                    try self.ev_ffn_ready.record(self.stream);
+                    try self.shared_stream.wait(self.ev_ffn_ready);
+                    try self.runDenseOn(self.shared_stream, self.ffn_in_bf16.ptr, l.shared_up, self.sh_up_bf16.ptr, total_rows, self.shared_inter_local, H, false, true);
+                    try self.runDenseOn(self.shared_stream, self.sh_up_bf16.ptr, l.shared_down, sh_part_ptr, total_rows, H, self.shared_inter_local, true, false);
+                    try self.ev_shared_done.record(self.shared_stream);
+                }
+                try self.runLinear(self.ffn_in_bf16.ptr, l.gate_kernel.ptr, self.router_logits_f32.ptr, total_rows, E, H, true);
+                if (prof_this) try self.profSync(&pt, &self.prof_router_ns);
                 try self.ergo_k.moeLayerTfq6(
                     &self.tfq6_k,
                     self.stream,
-                    l.moe.layer,
+                    moe_l,
                     self.ffn_in_bf16.ptr,
                     H,
                     self.router_logits_f32.ptr,
@@ -660,11 +893,17 @@ pub const Engine = struct {
                     true,
                     false,
                 );
-                try self.runLinear(self.ffn_in_bf16.ptr, l.shared_up.ptr, self.sh_up_bf16.ptr, total_rows, self.shared_inter_local, H, false);
-                try self.ergo_k.relu2Bf16(self.stream, self.sh_up_bf16.ptr, self.sh_up_bf16.ptr, @as(u64, total_rows) * self.shared_inter_local);
-                try self.runLinear(self.sh_up_bf16.ptr, l.shared_down.ptr, sh_part_ptr, total_rows, H, self.shared_inter_local, true);
+                if (prof_this) try self.profSync(&pt, &self.prof_moe_ns);
+                if (use_conc_shared) {
+                    try self.stream.wait(self.ev_shared_done);
+                } else {
+                    try self.runDense(self.ffn_in_bf16.ptr, l.shared_up, self.sh_up_bf16.ptr, total_rows, self.shared_inter_local, H, false, true);
+                    try self.runDense(self.sh_up_bf16.ptr, l.shared_down, sh_part_ptr, total_rows, H, self.shared_inter_local, true, false);
+                    if (prof_this) try self.profSync(&pt, &self.prof_shared_ns);
+                }
                 // Collective #2: reduce [moe_partial, sh_dn_partial] in one All-Gather + deterministic rank-order sum.
-                try self.tpReduceF32ToBf16(moe_part_ptr, ffn_red_ptr, 2 * total_rows);
+                try self.tpReduceF32ToBf16(moe_part_ptr, ffn_red_ptr, 2 * total_rows, &self.prof_nccl2_ns, if (sample_nccl) rel_i * 2 + 1 else null);
+                if (prof_this) pt = monoNs();
 
                 try self.ergo_k.residualNorm(self.stream, .{
                     .branch_bf16 = ffn_red_ptr,
@@ -683,11 +922,14 @@ pub const Engine = struct {
                     .next_w_bf16 = false,
                     .shared_scale_bf16 = false,
                 });
+                if (prof_this) try self.profSync(&pt, &self.prof_res2_ns);
             } else {
+                try self.runLinear(self.ffn_in_bf16.ptr, l.gate_kernel.ptr, self.router_logits_f32.ptr, total_rows, E, H, true);
+                if (prof_this) try self.profSync(&pt, &self.prof_router_ns);
                 try self.ergo_k.moeLayerTfq6(
                     &self.tfq6_k,
                     self.stream,
-                    l.moe.layer,
+                    moe_l,
                     self.ffn_in_bf16.ptr,
                     H,
                     self.router_logits_f32.ptr,
@@ -704,9 +946,10 @@ pub const Engine = struct {
                     false,
                     false,
                 );
-                try self.runLinear(self.ffn_in_bf16.ptr, l.shared_up.ptr, self.sh_up_bf16.ptr, total_rows, self.shared_inter_local, H, false);
-                try self.ergo_k.relu2Bf16(self.stream, self.sh_up_bf16.ptr, self.sh_up_bf16.ptr, @as(u64, total_rows) * self.shared_inter_local);
-                try self.runLinear(self.sh_up_bf16.ptr, l.shared_down.ptr, self.sh_dn_bf16.ptr, total_rows, H, self.shared_inter_local, false);
+                if (prof_this) try self.profSync(&pt, &self.prof_moe_ns);
+                try self.runDense(self.ffn_in_bf16.ptr, l.shared_up, self.sh_up_bf16.ptr, total_rows, self.shared_inter_local, H, false, true);
+                try self.runDense(self.sh_up_bf16.ptr, l.shared_down, self.sh_dn_bf16.ptr, total_rows, H, self.shared_inter_local, false, false);
+                if (prof_this) try self.profSync(&pt, &self.prof_shared_ns);
 
                 try self.ergo_k.residualNorm(self.stream, .{
                     .branch_bf16 = self.moe_out_bf16.ptr,
@@ -725,7 +968,42 @@ pub const Engine = struct {
                     .next_w_bf16 = false,
                     .shared_scale_bf16 = false,
                 });
+                if (prof_this) try self.profSync(&pt, &self.prof_res2_ns);
             }
+        }
+        if (prof_this) {
+            self.prof_calls += 1;
+            if (self.tp_rank == 0 and (self.prof_calls == 8 or self.prof_calls == 16)) {
+                const denom: f64 = @as(f64, @floatFromInt(self.prof_calls * active_layers.len)) * 1e6;
+                std.log.info(
+                    "stage1_profile (ms/layer, n={d}): wqkv={d:.3} attn={d:.3} wo={d:.3} nccl1={d:.3} res1={d:.3} router={d:.3} moe={d:.3} shared={d:.3} nccl2={d:.3} sum={d:.3} res2={d:.3}",
+                    .{
+                        self.prof_calls,
+                        @as(f64, @floatFromInt(self.prof_wqkv_ns)) / denom,
+                        @as(f64, @floatFromInt(self.prof_attn_ns)) / denom,
+                        @as(f64, @floatFromInt(self.prof_wo_ns)) / denom,
+                        @as(f64, @floatFromInt(self.prof_nccl1_ns)) / denom,
+                        @as(f64, @floatFromInt(self.prof_res1_ns)) / denom,
+                        @as(f64, @floatFromInt(self.prof_router_ns)) / denom,
+                        @as(f64, @floatFromInt(self.prof_moe_ns)) / denom,
+                        @as(f64, @floatFromInt(self.prof_shared_ns)) / denom,
+                        @as(f64, @floatFromInt(self.prof_nccl2_ns)) / denom,
+                        @as(f64, @floatFromInt(self.prof_sum_ns)) / denom,
+                        @as(f64, @floatFromInt(self.prof_res2_ns)) / denom,
+                    },
+                );
+            }
+        }
+
+        if (sample_nccl) {
+            try self.stream.synchronize();
+            var sum_ms: f64 = 0.0;
+            for (0..active_layers.len * 2) |k| {
+                const ems = Event.elapsedMs(self.nccl_ev_start[k], self.nccl_ev_end[k]) catch 0.0;
+                if (ems > 0.0) sum_ms += @floatCast(ems);
+            }
+            self.nccl_sample_ms_sum += sum_ms;
+            self.nccl_sample_count += 1;
         }
 
         // Advance per-stream cache positions & window tracking.
@@ -1416,17 +1694,19 @@ fn loadLayerRangeDistributed(self: *const Engine, io: std.Io, model_dir: []const
         errdefer k_norm_w.free();
 
         const wqkv_t = if (is_root) try store_opt.?.getLayer(li, "attention.wqkv.weight") else undefined;
-        var wqkv = try scatterHostBytes(self, &staging, @as(usize, self.qkv_out_local) * H * 2, struct {
+        var wqkv_raw = try scatterHostBytes(self, &staging, @as(usize, self.qkv_out_local) * H * 2, struct {
             eng: *const Engine,
             t: core.safetensors.Tensor,
             fn sliceForRank(ctx: @This(), rank: u32) ![]u8 {
                 return uploadWqkvForRank(ctx.eng, ctx.t, rank);
             }
         }{ .eng = self, .t = wqkv_t });
-        errdefer wqkv.free();
+        errdefer wqkv_raw.free();
+        var wqkv = try self.quantizeDenseWeight(&wqkv_raw, self.qkv_out_local, @intCast(H));
+        errdefer wqkv.deinit();
 
         const wo_t = if (is_root) try store_opt.?.getLayer(li, "attention.wo.weight") else undefined;
-        var wo = try scatterHostBytes(self, &staging, H * attn_in_local * 2, struct {
+        var wo_raw = try scatterHostBytes(self, &staging, H * attn_in_local * 2, struct {
             eng: *const Engine,
             t: core.safetensors.Tensor,
             h: usize,
@@ -1435,7 +1715,9 @@ fn loadLayerRangeDistributed(self: *const Engine, io: std.Io, model_dir: []const
                 return extractRowTpBf16(ctx.eng, ctx.t, ctx.h, ctx.in_tot, false, rank);
             }
         }{ .eng = self, .t = wo_t, .h = H, .in_tot = attn_in_total });
-        errdefer wo.free();
+        errdefer wo_raw.free();
+        var wo = try self.quantizeDenseWeight(&wo_raw, @intCast(H), @intCast(attn_in_local));
+        errdefer wo.deinit();
 
         var post_attn_norm_w = try bcastF32Tensor(self, if (is_root) try store_opt.?.getLayer(li, "post_attention_norm.weight") else null, H);
         errdefer post_attn_norm_w.free();
@@ -1449,7 +1731,7 @@ fn loadLayerRangeDistributed(self: *const Engine, io: std.Io, model_dir: []const
         errdefer router_bias.free();
 
         const sh_up_t = if (is_root) try store_opt.?.getLayerAlt(li, "feed_forward.shared_up_proj", "feed_forward.shared_up_proj.weight") else undefined;
-        var shared_up = try scatterHostBytes(self, &staging, @as(usize, self.shared_inter_local) * H * 2, struct {
+        var sh_up_raw = try scatterHostBytes(self, &staging, @as(usize, self.shared_inter_local) * H * 2, struct {
             eng: *const Engine,
             t: core.safetensors.Tensor,
             s: usize,
@@ -1458,10 +1740,12 @@ fn loadLayerRangeDistributed(self: *const Engine, io: std.Io, model_dir: []const
                 return extractColTpBf16(ctx.eng, ctx.t, ctx.s, ctx.h, true, false, rank);
             }
         }{ .eng = self, .t = sh_up_t, .s = S, .h = H });
-        errdefer shared_up.free();
+        errdefer sh_up_raw.free();
+        var shared_up = try self.quantizeDenseWeight(&sh_up_raw, self.shared_inter_local, @intCast(H));
+        errdefer shared_up.deinit();
 
         const sh_dn_t = if (is_root) try store_opt.?.getLayerAlt(li, "feed_forward.shared_down_proj", "feed_forward.shared_down_proj.weight") else undefined;
-        var shared_down = try scatterHostBytes(self, &staging, H * @as(usize, self.shared_inter_local) * 2, struct {
+        var sh_dn_raw = try scatterHostBytes(self, &staging, H * @as(usize, self.shared_inter_local) * 2, struct {
             eng: *const Engine,
             t: core.safetensors.Tensor,
             h: usize,
@@ -1470,7 +1754,9 @@ fn loadLayerRangeDistributed(self: *const Engine, io: std.Io, model_dir: []const
                 return extractRowTpBf16(ctx.eng, ctx.t, ctx.h, ctx.s, true, rank);
             }
         }{ .eng = self, .t = sh_dn_t, .h = H, .s = S });
-        errdefer shared_down.free();
+        errdefer sh_dn_raw.free();
+        var shared_down = try self.quantizeDenseWeight(&sh_dn_raw, @intCast(H), self.shared_inter_local);
+        errdefer shared_down.deinit();
 
         var shared_norm_w = try bcastF32Tensor(self, if (is_root) try store_opt.?.getLayer(li, "feed_forward.shared_expert_output_norm.scale") else null, H);
         errdefer shared_norm_w.free();
@@ -1568,10 +1854,14 @@ fn loadLayerRange(self: *const Engine, io: std.Io, model_dir: []const u8) ![]Lay
         errdefer q_norm_w.free();
         var k_norm_w = try uploadF32Tensor(self.gpa, &self.driver, try store.getLayer(li, "attention.k_norm.weight"), hd);
         errdefer k_norm_w.free();
-        var wqkv = try uploadWqkv(self, try store.getLayer(li, "attention.wqkv.weight"));
-        errdefer wqkv.free();
-        var wo = try uploadRowTpBf16(self, try store.getLayer(li, "attention.wo.weight"), H, attn_in_total, false);
-        errdefer wo.free();
+        var wqkv_raw = try uploadWqkv(self, try store.getLayer(li, "attention.wqkv.weight"));
+        errdefer wqkv_raw.free();
+        var wqkv = try self.quantizeDenseWeight(&wqkv_raw, self.qkv_out_local, @intCast(H));
+        errdefer wqkv.deinit();
+        var wo_raw = try uploadRowTpBf16(self, try store.getLayer(li, "attention.wo.weight"), H, attn_in_total, false);
+        errdefer wo_raw.free();
+        var wo = try self.quantizeDenseWeight(&wo_raw, @intCast(H), self.q_heads_local * @as(u32, @intCast(hd)));
+        errdefer wo.deinit();
         var post_attn_norm_w = try uploadF32Tensor(self.gpa, &self.driver, try store.getLayer(li, "post_attention_norm.weight"), H);
         errdefer post_attn_norm_w.free();
         var post_attn_scale = try uploadF32Tensor(self.gpa, &self.driver, try store.getLayer(li, "post_attention_residual.scale"), H);
@@ -1582,10 +1872,14 @@ fn loadLayerRange(self: *const Engine, io: std.Io, model_dir: []const u8) ![]Lay
         errdefer gate_kernel.free();
         var router_bias = try uploadF32Tensor(self.gpa, &self.driver, try store.getLayer(li, "feed_forward.router_bias"), E);
         errdefer router_bias.free();
-        var shared_up = try uploadColTpBf16(self, try store.getLayerAlt(li, "feed_forward.shared_up_proj", "feed_forward.shared_up_proj.weight"), S, H, true, false);
-        errdefer shared_up.free();
-        var shared_down = try uploadRowTpBf16(self, try store.getLayerAlt(li, "feed_forward.shared_down_proj", "feed_forward.shared_down_proj.weight"), H, S, true);
-        errdefer shared_down.free();
+        var sh_up_raw = try uploadColTpBf16(self, try store.getLayerAlt(li, "feed_forward.shared_up_proj", "feed_forward.shared_up_proj.weight"), S, H, true, false);
+        errdefer sh_up_raw.free();
+        var shared_up = try self.quantizeDenseWeight(&sh_up_raw, self.shared_inter_local, @intCast(H));
+        errdefer shared_up.deinit();
+        var sh_dn_raw = try uploadRowTpBf16(self, try store.getLayerAlt(li, "feed_forward.shared_down_proj", "feed_forward.shared_down_proj.weight"), H, S, true);
+        errdefer sh_dn_raw.free();
+        var shared_down = try self.quantizeDenseWeight(&sh_dn_raw, @intCast(H), self.shared_inter_local);
+        errdefer shared_down.deinit();
         var shared_norm_w = try uploadF32Tensor(self.gpa, &self.driver, try store.getLayer(li, "feed_forward.shared_expert_output_norm.scale"), H);
         errdefer shared_norm_w.free();
         var expert_norm_w = try uploadF32Slice(

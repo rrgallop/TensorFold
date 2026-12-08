@@ -109,6 +109,66 @@ extern "C" __global__ __launch_bounds__(256) void ergo_residual_norm_f32_bf16_k(
     __shared__ float s_red[8];
     const float inv_h = __fdiv_rn(1.0f, static_cast<float>(hidden));
 
+    if (hidden == 8192u) {
+        float reg[32];
+        float inv_rms_s = 0.0f;
+
+        if (has_shared) {
+            float sum_s = 0.0f;
+            #pragma unroll
+            for (uint32_t c = 0u; c < 32u; ++c) {
+                const uint32_t i = c * 256u + tid;
+                float sv = ergo_bf16_to_f32(sh_row[i]);
+                reg[c] = sv;
+                sum_s += sv * sv;
+            }
+            float tot_s = ergo_block_sum_256(sum_s, s_red, warp, lane);
+            inv_rms_s = __fdiv_rn(1.0f, __fsqrt_rn(tot_s * inv_h + eps));
+        }
+
+        float sum_b = 0.0f;
+        #pragma unroll
+        for (uint32_t c = 0u; c < 32u; ++c) {
+            const uint32_t i = c * 256u + tid;
+            float bv = ergo_bf16_to_f32(b_row[i]);
+            if (has_shared) {
+                float sw = ergo_load_norm_w(shared_scale, i, shared_w_bf16);
+                float s_norm = ergo_round_bf16_f32(reg[c] * inv_rms_s * sw);
+                bv = ergo_round_bf16_f32(bv + s_norm);
+            }
+            reg[c] = bv;
+            sum_b += bv * bv;
+        }
+        float tot_b = ergo_block_sum_256(sum_b, s_red, warp, lane);
+        float inv_rms_b = __fdiv_rn(1.0f, __fsqrt_rn(tot_b * inv_h + eps));
+
+        float sum_r = 0.0f;
+        #pragma unroll
+        for (uint32_t c = 0u; c < 32u; ++c) {
+            const uint32_t i = c * 256u + tid;
+            float pw = ergo_load_norm_w(post_w, i, post_bf16);
+            float b_norm = reg[c] * inv_rms_b * pw;
+            float alpha = 0.0f, beta = 1.0f;
+            ergo_spherical_coeffs(__ldg(residual_scale + i), alpha, beta);
+            float res = alpha * b_norm + beta * r_in_row[i];
+            r_out_row[i] = res;
+            reg[c] = res;
+            sum_r += res * res;
+        }
+
+        if (write_next) {
+            float tot_r = ergo_block_sum_256(sum_r, s_red, warp, lane);
+            float inv_rms_r = __fdiv_rn(1.0f, __fsqrt_rn(tot_r * inv_h + eps));
+            #pragma unroll
+            for (uint32_t c = 0u; c < 32u; ++c) {
+                const uint32_t i = c * 256u + tid;
+                float nw = ergo_load_norm_w(next_w, i, next_bf16);
+                nxt_row[i] = ergo_f32_to_bf16_u16(reg[c] * inv_rms_r * nw);
+            }
+        }
+        return;
+    }
+
     if (hidden <= 8192u) {
         float reg[32];
         uint32_t count = 0u;
@@ -527,5 +587,285 @@ extern "C" __global__ __launch_bounds__(256) void ergo_expert_rmsnorm_weighted_s
         } else {
             reinterpret_cast<uint16_t*>(out)[out_base + j] = ergo_f32_to_bf16_u16(acc);
         }
+    }
+}
+
+// 7. Streaming BF16 GEMV for small-batch decode (M <= 4, K % 256 == 0).
+static __device__ __forceinline__ uint4 ergo_ld_stream_u4(const void* p) {
+    uint4 r;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                 : "l"(p));
+    return r;
+}
+
+static __device__ __forceinline__ float ergo_dot8_bf16(uint4 a, uint4 b) {
+    float s = __uint_as_float(a.x << 16) * __uint_as_float(b.x << 16);
+    s = fmaf(__uint_as_float(a.x & 0xFFFF0000u), __uint_as_float(b.x & 0xFFFF0000u), s);
+    s = fmaf(__uint_as_float(a.y << 16), __uint_as_float(b.y << 16), s);
+    s = fmaf(__uint_as_float(a.y & 0xFFFF0000u), __uint_as_float(b.y & 0xFFFF0000u), s);
+    s = fmaf(__uint_as_float(a.z << 16), __uint_as_float(b.z << 16), s);
+    s = fmaf(__uint_as_float(a.z & 0xFFFF0000u), __uint_as_float(b.z & 0xFFFF0000u), s);
+    s = fmaf(__uint_as_float(a.w << 16), __uint_as_float(b.w << 16), s);
+    s = fmaf(__uint_as_float(a.w & 0xFFFF0000u), __uint_as_float(b.w & 0xFFFF0000u), s);
+    return s;
+}
+
+extern "C" __global__ __launch_bounds__(256) void ergo_bf16_gemv_k(
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ w,
+    void* __restrict__ out,
+    uint32_t m,
+    uint32_t n,
+    uint32_t k,
+    uint32_t flags
+) {
+    // flags: bit 0 = out_f32, bit 1 = relu2 (after bf16 round, matching bf16 linear + relu2_bf16)
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row = blockIdx.x * 8u + warp;
+    const uint32_t chunks = k >> 3;
+    const uint32_t safe_row = (row < n) ? row : (n - 1u);
+    const uint4* w_row = reinterpret_cast<const uint4*>(w + static_cast<uint64_t>(safe_row) * k);
+
+    __shared__ uint4 s_x[4][256];
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (uint32_t c_base = 0u; c_base < chunks; c_base += 256u) {
+        const uint32_t c_rem = min(256u, chunks - c_base);
+        if (tid < c_rem) {
+            const uint32_t c_idx = c_base + tid;
+            s_x[0][tid] = reinterpret_cast<const uint4*>(x)[c_idx];
+            if (m > 1u) s_x[1][tid] = reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(k))[c_idx];
+            if (m > 2u) s_x[2][tid] = reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(2u) * k)[c_idx];
+            if (m > 3u) s_x[3][tid] = reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(3u) * k)[c_idx];
+        }
+        __syncthreads();
+
+        uint4 wv[8];
+        #pragma unroll
+        for (uint32_t u = 0u; u < 8u; ++u) {
+            const uint32_t off = u * 32u + lane;
+            wv[u] = (off < c_rem) ? ergo_ld_stream_u4(w_row + c_base + off) : make_uint4(0u, 0u, 0u, 0u);
+        }
+        #pragma unroll
+        for (uint32_t u = 0u; u < 8u; ++u) {
+            const uint32_t off = u * 32u + lane;
+            if (off < c_rem) {
+                acc0 += ergo_dot8_bf16(wv[u], s_x[0][off]);
+                if (m > 1u) acc1 += ergo_dot8_bf16(wv[u], s_x[1][off]);
+                if (m > 2u) acc2 += ergo_dot8_bf16(wv[u], s_x[2][off]);
+                if (m > 3u) acc3 += ergo_dot8_bf16(wv[u], s_x[3][off]);
+            }
+        }
+        if (c_base + 256u < chunks) __syncthreads();
+    }
+
+    acc0 = ergo_warp_sum(acc0);
+    if (m > 1u) acc1 = ergo_warp_sum(acc1);
+    if (m > 2u) acc2 = ergo_warp_sum(acc2);
+    if (m > 3u) acc3 = ergo_warp_sum(acc3);
+
+    if (lane == 0u && row < n) {
+        const bool out_f32 = (flags & 1u) != 0u;
+        const bool do_relu2 = (flags & 2u) != 0u;
+        float vals[4] = { acc0, acc1, acc2, acc3 };
+        #pragma unroll
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            if (r >= m) break;
+            float v = vals[r];
+            if (do_relu2) {
+                float vb = ergo_round_bf16_f32(v);
+                float rp = (vb > 0.0f) ? vb : 0.0f;
+                v = rp * rp;
+            }
+            const uint64_t idx = static_cast<uint64_t>(r) * n + row;
+            if (out_f32) {
+                reinterpret_cast<float*>(out)[idx] = v;
+            } else {
+                reinterpret_cast<uint16_t*>(out)[idx] = ergo_f32_to_bf16_u16(v);
+            }
+        }
+    }
+}
+
+// 8. On-load symmetric per-row W8 quantization + streaming W8 GEMV (M <= 4, K % 256 == 0) + BF16 dequant for prefill.
+extern "C" __global__ __launch_bounds__(256) void ergo_quant_bf16_to_w8_k(
+    const uint16_t* __restrict__ w_bf16,
+    int8_t* __restrict__ w_i8,
+    float* __restrict__ row_sc,
+    uint32_t n,
+    uint32_t k
+) {
+    const uint32_t row = blockIdx.x;
+    if (row >= n) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint16_t* src = w_bf16 + static_cast<uint64_t>(row) * k;
+    int8_t* dst = w_i8 + static_cast<uint64_t>(row) * k;
+
+    float amax = 0.0f;
+    for (uint32_t j = tid; j < k; j += 256u) {
+        float v = fabsf(ergo_bf16_to_f32(src[j]));
+        if (v > amax) amax = v;
+    }
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {
+        float o = __shfl_xor_sync(0xFFFFFFFFu, amax, off);
+        if (o > amax) amax = o;
+    }
+    __shared__ float s_max[8];
+    if (lane == 0u) s_max[warp] = amax;
+    __syncthreads();
+    if (warp == 0u) {
+        float v = (lane < 8u) ? s_max[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off >= 1; off >>= 1) {
+            float o = __shfl_xor_sync(0xFFFFFFFFu, v, off);
+            if (o > v) v = o;
+        }
+        if (lane == 0u) s_max[0] = v;
+    }
+    __syncthreads();
+    const float max_v = s_max[0];
+    const float sc = (max_v > 0.0f) ? (max_v / 127.0f) : 0.0f;
+    const float inv_sc = (max_v > 0.0f) ? (127.0f / max_v) : 0.0f;
+    if (tid == 0u) row_sc[row] = sc;
+    for (uint32_t j = tid; j < k; j += 256u) {
+        float q = rintf(ergo_bf16_to_f32(src[j]) * inv_sc);
+        q = fminf(127.0f, fmaxf(-127.0f, q));
+        dst[j] = static_cast<int8_t>(static_cast<int32_t>(q));
+    }
+}
+
+static __device__ __forceinline__ float ergo_dot8_i8_bf16(uint32_t w4_lo, uint32_t w4_hi, uint4 xb) {
+    int8_t a0 = static_cast<int8_t>(w4_lo & 0xFFu);
+    int8_t a1 = static_cast<int8_t>((w4_lo >> 8) & 0xFFu);
+    int8_t a2 = static_cast<int8_t>((w4_lo >> 16) & 0xFFu);
+    int8_t a3 = static_cast<int8_t>((w4_lo >> 24) & 0xFFu);
+    int8_t a4 = static_cast<int8_t>(w4_hi & 0xFFu);
+    int8_t a5 = static_cast<int8_t>((w4_hi >> 8) & 0xFFu);
+    int8_t a6 = static_cast<int8_t>((w4_hi >> 16) & 0xFFu);
+    int8_t a7 = static_cast<int8_t>((w4_hi >> 24) & 0xFFu);
+    float s = static_cast<float>(a0) * __uint_as_float(xb.x << 16);
+    s = fmaf(static_cast<float>(a1), __uint_as_float(xb.x & 0xFFFF0000u), s);
+    s = fmaf(static_cast<float>(a2), __uint_as_float(xb.y << 16), s);
+    s = fmaf(static_cast<float>(a3), __uint_as_float(xb.y & 0xFFFF0000u), s);
+    s = fmaf(static_cast<float>(a4), __uint_as_float(xb.z << 16), s);
+    s = fmaf(static_cast<float>(a5), __uint_as_float(xb.z & 0xFFFF0000u), s);
+    s = fmaf(static_cast<float>(a6), __uint_as_float(xb.w << 16), s);
+    s = fmaf(static_cast<float>(a7), __uint_as_float(xb.w & 0xFFFF0000u), s);
+    return s;
+}
+
+extern "C" __global__ __launch_bounds__(256) void ergo_w8_gemv_k(
+    const uint16_t* __restrict__ x,
+    const int8_t* __restrict__ w_i8,
+    const float* __restrict__ row_sc,
+    void* __restrict__ out,
+    uint32_t m,
+    uint32_t n,
+    uint32_t k,
+    uint32_t flags
+) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row = blockIdx.x * 8u + warp;
+    const uint32_t chunks8 = k >> 3;
+    const uint32_t safe_row = (row < n) ? row : (n - 1u);
+    const uint4* w_row16 = reinterpret_cast<const uint4*>(w_i8 + static_cast<uint64_t>(safe_row) * k);
+
+    __shared__ uint4 s_x[4][256];
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (uint32_t c_base = 0u; c_base < chunks8; c_base += 256u) {
+        const uint32_t c_rem = min(256u, chunks8 - c_base);
+        if (tid < c_rem) {
+            const uint32_t c_idx = c_base + tid;
+            s_x[0][tid] = reinterpret_cast<const uint4*>(x)[c_idx];
+            if (m > 1u) s_x[1][tid] = reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(k))[c_idx];
+            if (m > 2u) s_x[2][tid] = reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(2u) * k)[c_idx];
+            if (m > 3u) s_x[3][tid] = reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(3u) * k)[c_idx];
+        }
+        __syncthreads();
+
+        const uint32_t w_base16 = c_base >> 1;
+        const uint32_t w_rem16 = c_rem >> 1;
+        uint4 wv[4];
+        #pragma unroll
+        for (uint32_t u = 0u; u < 4u; ++u) {
+            const uint32_t off16 = u * 32u + lane;
+            wv[u] = (off16 < w_rem16) ? ergo_ld_stream_u4(w_row16 + w_base16 + off16) : make_uint4(0u, 0u, 0u, 0u);
+        }
+        #pragma unroll
+        for (uint32_t u = 0u; u < 4u; ++u) {
+            const uint32_t off16 = u * 32u + lane;
+            if (off16 < w_rem16) {
+                const uint32_t x0 = off16 * 2u;
+                const uint32_t x1 = x0 + 1u;
+                acc0 += ergo_dot8_i8_bf16(wv[u].x, wv[u].y, s_x[0][x0]);
+                acc0 += ergo_dot8_i8_bf16(wv[u].z, wv[u].w, s_x[0][x1]);
+                if (m > 1u) {
+                    acc1 += ergo_dot8_i8_bf16(wv[u].x, wv[u].y, s_x[1][x0]);
+                    acc1 += ergo_dot8_i8_bf16(wv[u].z, wv[u].w, s_x[1][x1]);
+                }
+                if (m > 2u) {
+                    acc2 += ergo_dot8_i8_bf16(wv[u].x, wv[u].y, s_x[2][x0]);
+                    acc2 += ergo_dot8_i8_bf16(wv[u].z, wv[u].w, s_x[2][x1]);
+                }
+                if (m > 3u) {
+                    acc3 += ergo_dot8_i8_bf16(wv[u].x, wv[u].y, s_x[3][x0]);
+                    acc3 += ergo_dot8_i8_bf16(wv[u].z, wv[u].w, s_x[3][x1]);
+                }
+            }
+        }
+        if (c_base + 256u < chunks8) __syncthreads();
+    }
+
+    acc0 = ergo_warp_sum(acc0);
+    if (m > 1u) acc1 = ergo_warp_sum(acc1);
+    if (m > 2u) acc2 = ergo_warp_sum(acc2);
+    if (m > 3u) acc3 = ergo_warp_sum(acc3);
+
+    if (lane == 0u && row < n) {
+        const float sc = row_sc[row];
+        const bool out_f32 = (flags & 1u) != 0u;
+        const bool do_relu2 = (flags & 2u) != 0u;
+        float vals[4] = { acc0 * sc, acc1 * sc, acc2 * sc, acc3 * sc };
+        #pragma unroll
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            if (r >= m) break;
+            float v = vals[r];
+            if (do_relu2) {
+                float vb = ergo_round_bf16_f32(v);
+                float rp = (vb > 0.0f) ? vb : 0.0f;
+                v = rp * rp;
+            }
+            const uint64_t idx = static_cast<uint64_t>(r) * n + row;
+            if (out_f32) {
+                reinterpret_cast<float*>(out)[idx] = v;
+            } else {
+                reinterpret_cast<uint16_t*>(out)[idx] = ergo_f32_to_bf16_u16(v);
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void ergo_dequant_w8_to_bf16_k(
+    const int8_t* __restrict__ w_i8,
+    const float* __restrict__ row_sc,
+    uint16_t* __restrict__ w_bf16,
+    uint32_t n,
+    uint32_t k
+) {
+    const uint64_t total = static_cast<uint64_t>(n) * k;
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * 256ull + threadIdx.x;
+    const uint64_t step = static_cast<uint64_t>(gridDim.x) * 256ull;
+    for (; idx < total; idx += step) {
+        const uint32_t row = static_cast<uint32_t>(idx / k);
+        w_bf16[idx] = ergo_f32_to_bf16_u16(static_cast<float>(w_i8[idx]) * row_sc[row]);
     }
 }

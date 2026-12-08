@@ -38,6 +38,10 @@ pub const ErgoKernels = struct {
     sigmoid_topk_router: Function,
     relu2_bf16: Function,
     expert_rmsnorm_sum: Function,
+    bf16_gemv: Function,
+    quant_bf16_w8: Function,
+    w8_gemv: Function,
+    dequant_w8_bf16: Function,
 
     /// Loads Ergo kernels from TensorFold's embedded `kernels.ergo` fatbin.
     pub fn load(d: *const Driver) !ErgoKernels {
@@ -64,6 +68,10 @@ pub const ErgoKernels = struct {
             .sigmoid_topk_router = try mod.function("ergo_sigmoid_topk_router_k"),
             .relu2_bf16 = try mod.function("ergo_relu2_bf16_k"),
             .expert_rmsnorm_sum = try mod.function("ergo_expert_rmsnorm_weighted_sum_bf16_k"),
+            .bf16_gemv = try mod.function("ergo_bf16_gemv_k"),
+            .quant_bf16_w8 = try mod.function("ergo_quant_bf16_to_w8_k"),
+            .w8_gemv = try mod.function("ergo_w8_gemv_k"),
+            .dequant_w8_bf16 = try mod.function("ergo_dequant_w8_to_bf16_k"),
         };
     }
 
@@ -244,6 +252,83 @@ pub const ErgoKernels = struct {
         a.add(out_stride);
         a.add(routed_scaling_factor);
         try launch_.launch(self.sigmoid_topk_router, .{ .grid = .{ .x = num_tokens }, .block = .{ .x = 32 } }, stream, &a);
+    }
+
+    /// Launches `ergo_bf16_gemv_k` (`D[m, n] = X[m, k] . W[n, k]^T`, `1 <= m <= 4`, `k % 256 == 0`).
+    pub fn bf16Gemv(
+        self: *const ErgoKernels,
+        stream: Stream,
+        x: u64,
+        w: u64,
+        out: u64,
+        m: u32,
+        n: u32,
+        k: u32,
+        out_f32: bool,
+        relu2: bool,
+    ) !void {
+        if (m == 0 or m > 4 or n == 0 or k == 0 or (k % 256) != 0) return error.InvalidErgoConfig;
+        const flags: u32 = @as(u32, @intFromBool(out_f32)) | (@as(u32, @intFromBool(relu2)) << 1);
+        var a: launch_.Args = .{};
+        a.add(x);
+        a.add(w);
+        a.add(out);
+        a.add(m);
+        a.add(n);
+        a.add(k);
+        a.add(flags);
+        try launch_.launch(self.bf16_gemv, .{ .grid = .{ .x = (n + 7) / 8 }, .block = .{ .x = 256 } }, stream, &a);
+    }
+
+    pub fn quantBf16ToW8(self: *const ErgoKernels, stream: Stream, w_bf16: u64, w_i8: u64, row_sc: u64, n: u32, k: u32) !void {
+        if (n == 0 or k == 0) return error.InvalidErgoConfig;
+        var a: launch_.Args = .{};
+        a.add(w_bf16);
+        a.add(w_i8);
+        a.add(row_sc);
+        a.add(n);
+        a.add(k);
+        try launch_.launch(self.quant_bf16_w8, .{ .grid = .{ .x = n }, .block = .{ .x = 256 } }, stream, &a);
+    }
+
+    pub fn w8Gemv(
+        self: *const ErgoKernels,
+        stream: Stream,
+        x: u64,
+        w_i8: u64,
+        row_sc: u64,
+        out: u64,
+        m: u32,
+        n: u32,
+        k: u32,
+        out_f32: bool,
+        relu2: bool,
+    ) !void {
+        if (m == 0 or m > 4 or n == 0 or k == 0 or (k % 256) != 0) return error.InvalidErgoConfig;
+        const flags: u32 = @as(u32, @intFromBool(out_f32)) | (@as(u32, @intFromBool(relu2)) << 1);
+        var a: launch_.Args = .{};
+        a.add(x);
+        a.add(w_i8);
+        a.add(row_sc);
+        a.add(out);
+        a.add(m);
+        a.add(n);
+        a.add(k);
+        a.add(flags);
+        try launch_.launch(self.w8_gemv, .{ .grid = .{ .x = (n + 7) / 8 }, .block = .{ .x = 256 } }, stream, &a);
+    }
+
+    pub fn dequantW8ToBf16(self: *const ErgoKernels, stream: Stream, w_i8: u64, row_sc: u64, w_bf16: u64, n: u32, k: u32) !void {
+        const total = @as(u64, n) * k;
+        if (total == 0) return;
+        const blocks: u32 = @intCast(@min(@as(u64, 65535), (total + 255) / 256));
+        var a: launch_.Args = .{};
+        a.add(w_i8);
+        a.add(row_sc);
+        a.add(w_bf16);
+        a.add(n);
+        a.add(k);
+        try launch_.launch(self.dequant_w8_bf16, .{ .grid = .{ .x = blocks }, .block = .{ .x = 256 } }, stream, &a);
     }
 
     /// Launches `ergo_relu2_bf16_k` (`bf16(relu(f32(x))^2)`) for Layer 0 dense FFN and shared expert.

@@ -74,6 +74,11 @@ pub fn mailboxModule(b: *std.Build) *std.Build.Module {
     return mailbox_module.?;
 }
 
+/// `tp_kernel` built directly from a CUDA `nvcc` path (for `-Dgpu` builds where `-Dtp-nvcc` is not declared).
+pub fn mailboxModuleForNvcc(b: *std.Build, nvcc: ?[]const u8) *std.Build.Module {
+    return kernelModule(b, if (nvcc) |tool| mailboxFatbin(b, tool) else null);
+}
+
 pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, test_step: *std.Build.Step, opts: @import("options.zig").Tp) void {
     const host = b.graph.host;
     const suite_cuda = runtime(b, host, .debug);

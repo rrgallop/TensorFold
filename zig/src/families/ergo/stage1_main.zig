@@ -136,13 +136,8 @@ fn serveOneConnection(
     const timeout_ns: u64 = 300 * std.time.ns_per_s;
     const deadline = stage.net.nowNs() + timeout_ns;
 
-    const ranges = [2]stage.boot.Range{
-        .{ .first = 0, .end = first_layer },
-        .{ .first = first_layer, .end = end_layer },
-    };
-    const fp = stage.driver.fingerprint(drv.version, cfg_bytes, &ranges);
-
     // Round 0 hello + mutual HMAC proof (matches Stage 0 connectStage0Duplex).
+    // Supports serving any active_first_layer in [first_layer..end_layer) without reloading weights.
     var raw: [stage.frame.size]u8 = undefined;
     try stage.net.recvExact(conn, &raw, deadline);
     const hh = try stage.frame.decode(&raw, 40);
@@ -151,7 +146,26 @@ fn serveOneConnection(
     try stage.net.recvExact(conn, &theirs, deadline);
     if (std.mem.readInt(u32, theirs[0..4], .little) != 0) return error.NotNeighbour;
     if (std.mem.readInt(u32, theirs[4..8], .little) != 2) return error.OtherWorld;
-    if (!std.mem.eql(u8, theirs[8..40], &fp)) return error.OtherFingerprint;
+
+    var matched_split: ?u32 = null;
+    var fp: [32]u8 = undefined;
+    var ranges: [2]stage.boot.Range = undefined;
+    var cand: u32 = first_layer;
+    while (cand < end_layer) : (cand += 1) {
+        const cand_ranges = [2]stage.boot.Range{
+            .{ .first = 0, .end = cand },
+            .{ .first = cand, .end = end_layer },
+        };
+        const cand_fp = stage.driver.fingerprint(drv.version, cfg_bytes, &cand_ranges);
+        if (std.mem.eql(u8, theirs[8..40], &cand_fp)) {
+            matched_split = cand;
+            fp = cand_fp;
+            ranges = cand_ranges;
+            break;
+        }
+    }
+    const active_fl = matched_split orelse return error.OtherFingerprint;
+    try se.eng.setActiveFirstLayer(active_fl);
 
     var mine: [40]u8 = undefined;
     std.mem.writeInt(u32, mine[0..4], 1, .little);
@@ -204,6 +218,8 @@ fn serveOneConnection(
     try ring.send(.plan, 2, 0, &.{ buf[0..@intCast(h2.bytes)], rd1 });
 
     se.next_slot_idx = 0;
+    se.resetTimingStats();
+    defer se.logTimingStats(active_fl, end_layer);
     try se.configureWorkers(parallel, context);
     try drv.Driver.serve(gpa, se, &ring, parallel, context, 3);
 }
